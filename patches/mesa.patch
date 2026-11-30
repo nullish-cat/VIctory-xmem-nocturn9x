@@ -1914,6 +1914,37 @@ index bf1236b..d56a894 100644
  
     /* Global BO list */
     struct {
+diff --git a/src/compiler/nir/nir_lower_memory_model.c b/src/compiler/nir/nir_lower_memory_model.c
+index 4f018f1..4352e8b 100644
+--- a/src/compiler/nir/nir_lower_memory_model.c
++++ b/src/compiler/nir/nir_lower_memory_model.c
+@@ -51,6 +51,26 @@ get_intrinsic_info(nir_intrinsic_instr *intrin, nir_variable_mode *modes,
+       *reads = true;
+       *writes = true;
+       break;
++   case nir_intrinsic_image_heap_load:
++   case nir_intrinsic_image_heap_sparse_load:
++   case nir_intrinsic_bindless_image_load:
++   case nir_intrinsic_bindless_image_sparse_load:
++      *modes = nir_var_image;
++      *reads = true;
++      break;
++   case nir_intrinsic_image_heap_store:
++   case nir_intrinsic_bindless_image_store:
++      *modes = nir_var_image;
++      *writes = true;
++      break;
++   case nir_intrinsic_image_heap_atomic:
++   case nir_intrinsic_image_heap_atomic_swap:
++   case nir_intrinsic_bindless_image_atomic:
++   case nir_intrinsic_bindless_image_atomic_swap:
++      *modes = nir_var_image;
++      *reads = true;
++      *writes = true;
++      break;
+    case nir_intrinsic_load_ssbo:
+       *modes = nir_var_mem_ssbo;
+       *reads = true;
 diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
 index fbb8d69..804260c 100644
 --- a/src/compiler/spirv/spirv_to_nir.c
