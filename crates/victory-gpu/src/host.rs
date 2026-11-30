@@ -7297,14 +7297,19 @@ impl Meter {
                 let [blocks, draining, leaving, gone, refilled] = crate::pool::drains();
                 let [emptied, emptied_bytes, aged, aged_bytes, idle_bytes] =
                     [0, 1, 2, 3, 4].map(|i| crate::resource::LET_GO_FOR[i].load(Ordering::Relaxed));
+                let [in_holes, no_hole] = crate::pool::in_holes();
                 tracing::info!(
                     "texture blocks: {blocks} alive, {draining} being emptied ({leaving} of them with nothing left but what \
                          the card still runs), {gone} given back to the card since the start, {refilled} taken into use again for \
                          want of room elsewhere; host copies let go since the start: {emptied} to empty blocks ({} MB), \
-                         {aged} for room or age ({} MB); {} MB of host copies nothing showed at the last look under pressure",
+                         {aged} for room or age ({} MB); {} MB of host copies nothing showed at the last look under pressure; \
+                         without room, since the start {in_holes} textures put in free space of blocks already made, {no_hole} \
+                         found none; room line {}% of the budget, {}% with texture blocks' free space taken off",
                     emptied_bytes >> 20,
                     aged_bytes >> 20,
-                    idle_bytes >> 20
+                    idle_bytes >> 20,
+                    crate::resource::room_cap_percent(),
+                    crate::resource::room_percent()
                 );
             }
             {
@@ -7925,6 +7930,25 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .fold(state, |s, &(_, _, bits)| s & !bits)
 }
 
+/// `VICTORY_VRAM_BUDGET_MB`: the card's memory every budget-led choice
+/// (texture room, spare blocks, staging, mip caps) counts on, in place of
+/// the budget the system reports, above or below it. Unset: the system's.
+/// The system's budget is the card less what other programs hold; above it,
+/// new memory makes the kernel move buffers to the PC's memory, the least
+/// recently used first, whosever they are, unless the title's cgroup is
+/// protected (`dmem.low`, which a foreground booster sets for the focused
+/// window's scope).
+fn vram_budget() -> Option<u64> {
+    static ON: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VRAM_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb >= 1024)
+            .map(|mb| mb << 20)
+    })
+}
+
 impl Host {
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
@@ -7965,7 +7989,7 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         Some([
-            own.Budget,
+            vram_budget().unwrap_or(own.Budget),
             own.CurrentUsage,
             shared.Budget,
             shared.CurrentUsage,
