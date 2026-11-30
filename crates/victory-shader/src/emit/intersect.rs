@@ -41,6 +41,46 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    /// Whether the program currently being translated traces shadow rays
+    /// (`CS_RaytraceShadows*`, MiniVI 1219839).
+    pub(in crate::emit) static OCCLUSION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+pub(in crate::emit) fn note_program(container: &[u8]) {
+    OCCLUSION.set(occlusion_program(container));
+}
+
+pub(in crate::emit) fn occlusion_program(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"CS_RaytraceShadows";
+    !shadow_rays_lit() && container.windows(NAME.len()).any(|w| w == NAME)
+}
+
+fn shadow_rays_lit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_RAYS_LIT").is_some_and(|v| v == "1"))
+}
+
+const OCCLUDER: u32 = 8;
+const OCCLUDER_AT: f32 = 0.996;
+
+fn no_hit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_BVH_NO_HIT").is_some_and(|v| v == "1")
+            && !std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+    })
+}
+
+fn bvh_miss() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1")
+            && !std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+    })
+}
+
 /// Where the instruction's node is.
 #[derive(Clone, Copy)]
 enum NodeAt {
@@ -154,6 +194,41 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
+        if no_hit() || bvh_miss() {
+            // Structures are not built: skip memory/fault-buffer lookups entirely (MiniVI 1219839).
+            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let none = self.s.m.i32(bvh::NONE);
+            if OCCLUSION.get() {
+                let k7 = self.s.m.i32(7);
+                let kind = self.s.m.bin(c, Bin::And, pointer, k7);
+                let is_triangle = self.s.m.cmp(c, pred::IULT, kind, k4);
+                let at = self.s.m.f32(OCCLUDER_AT.to_bits());
+                let t = self.s.m.bin(c, Bin::Mul, ray.extent, at);
+                let far = self.s.m.f32(1e38f32.to_bits());
+                let near = self.s.m.cmp(c, pred::OLT, t, far);
+                let t = self.s.m.select(c, near, t, far);
+                let t = self.as_int(t);
+                let hit = [1.0f32, 0.25, 0.25].map(|f| self.s.m.i32(f.to_bits()));
+                let child = self.s.m.i32(OCCLUDER);
+                let boxes = [child, none, none, none];
+                let triangle = [t, hit[0], hit[1], hit[2]];
+                for k in 0..4 {
+                    let miss = self.s.m.i32(bvh::MISS[k].to_bits());
+                    let leaf = self.s.m.select(c, is_triangle, triangle[k], miss);
+                    let r = self.s.m.select(c, is_box, boxes[k], leaf);
+                    self.write(inst, Reg::V(dst + k as u8), r, guard);
+                }
+                return Ok(());
+            }
+            for (k, miss) in bvh::MISS.into_iter().enumerate() {
+                let miss = self.s.m.i32(miss.to_bits());
+                let r = self.s.m.select(c, is_box, none, miss);
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         let test = match nodes {
             BvhNodes::Resource => {
                 let src = self

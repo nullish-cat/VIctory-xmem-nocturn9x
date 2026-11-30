@@ -51,6 +51,10 @@ pub(crate) enum Role {
     /// Adds the lamps' light to what the air scatters (the last program
     /// that writes that volume before it is summed up along the view).
     Air,
+    /// Shades the probes whose light the air reads (`CS_ShadeAlpha_`, ScarlettPort#843).
+    AirProbes,
+    /// Fallback air-probe shader (`CS_GatherAndShadeAlpha_Fallback`), logged once.
+    AirProbesFallback,
     Miss,
     ScreenHits,
     /// Clamps opaque temporal reflection history (`CS_UpdateHistory`).
@@ -111,6 +115,10 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if has(b"CS_ShadeAlpha_") {
+        Some(Role::AirProbes)
+    } else if has(b"CS_GatherAndShadeAlpha_Fallback") {
+        Some(Role::AirProbesFallback)
     } else if has(b"CS_DeferredFallbacksAlpha_SkyProbe") {
         Some(Role::ReflectedAlpha)
     } else if has(b"CS_UpdateHistory") {
@@ -130,6 +138,8 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where the light of the air's probes is (3D R11G11B10 volume, ScarlettPort#843).
+pub(crate) const AIR_PROBES: (u8, u32) = (1, 96);
 pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
 /// Where the miss program reads the title's small map of its sky (32x32
 /// RGBA16F, absolute units) and the 16 bytes whose first float takes the
@@ -275,6 +285,38 @@ fn air() -> f32 {
     })
 }
 
+/// Maximum air-probe luminance without rays as a multiple of room light
+/// (`VICTORY_AMBIENT_AIR_PROBES=<multiple>`, default 4.0; 0/off disables,
+/// ScarlettPort#843).
+fn air_probes() -> Option<f32> {
+    static SET: OnceLock<Option<f32>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let text = std::env::var("VICTORY_AMBIENT_AIR_PROBES").unwrap_or_default();
+        let s = text.trim();
+        if s.is_empty() {
+            return Some(4.0);
+        }
+        if ["off", "false", "no"].iter().any(|o| s.eq_ignore_ascii_case(o)) {
+            return None;
+        }
+        s.parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map_or(Some(4.0), |v| (v > 0.0).then_some(v))
+    })
+}
+
+fn fallback_air_probes_seen() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if SAID.is_completed() || air_probes().is_none() || crate::pipeline::builder_runs() {
+        return;
+    }
+    SAID.call_once(|| {
+        tracing::warn!(
+            "air probes shaded by CS_GatherAndShadeAlpha_Fallback (VICTORY_AMBIENT_AIR_PROBES follows CS_ShadeAlpha only)"
+        );
+    });
+}
 fn reflect_cap() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
@@ -443,7 +485,7 @@ fn parse_floor(set: &str) -> f32 {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(SRV(t1, flags=DESCRIPTORS_VOLATILE)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR)"
+#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(SRV(t1, flags=DESCRIPTORS_VOLATILE)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -608,7 +650,8 @@ void gather(uint3 at : SV_DispatchThreadID) {
 RWTexture3D<float3> scattered : register(u0);
 // No more than a multiple of the light around: of the room as the last
 // seconds showed it, and of the surface seen in this direction (towards a
-// window the air outside may be as bright as the sky is).
+// window the air outside may be as bright as the sky is). In dark interiors
+// near-field air must not exceed local surface luminance (MiniVI#263).
 [RootSignature(RS)]
 [numthreads(8, 8, 2)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
@@ -618,15 +661,30 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    float seen_luma = max(dot(seen_there, LUMA), 0.0);
+    float cells_luma = max(dot(cells[CELLS].rgb, LUMA), 0.0);
+    float room = min(cells_luma, seen_luma);
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float cap = air * lerp(room, seen_luma, far);
+    float3 c = scattered[at];
+    float has = dot(c, LUMA);
+    if (has > cap) scattered[at] = c * (cap / has);
+}
+// Source cap on CS_ShadeAlpha_'s air probe volume without rays (ScarlettPort#843).
+[RootSignature(RS)]
+[numthreads(8, 8, 2)]
+void clear_probes(uint3 at : SV_DispatchThreadID) {
+    uint w, h, d;
+    scattered.GetDimensions(w, h, d);
+    if (at.x >= w || at.y >= h || at.z >= d) return;
+    float cap = air * max(dot(cells[CELLS].rgb, LUMA), 0.0);
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
 }
 #endif
 
-#if defined(RAISE) || defined(HOLD)
+#if defined(RAISE) || defined(RAISE_OUTLIERS) || defined(HOLD)
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
@@ -768,7 +826,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#ifdef RAISE
+#if defined(RAISE) || defined(RAISE_OUTLIERS)
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
@@ -837,7 +895,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = ((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
+    was = ((asuint(was) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(was, 0.0);
     // Filter magenta, green, or electric-blue garbage probes left by uninitialized/corrupted memory on AMD.
     if (is_garbage_probe(was)) was = 0.0;
     float left = dot(was, LUMA);
@@ -849,6 +909,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
     float top = max(dot(found, LUMA) * bound, 1e-6);
     float has = dot(was, LUMA);
+#ifdef RAISE_OUTLIERS
+    float predicted = max(dot(found, LUMA), 1e-6);
+    float dim = 1.0 - smoothstep(0.06, 0.18, predicted);
+    float reject = dim * smoothstep(2.0, 5.0, has / predicted);
+    float capScale = min(1.0, top / max(has, 1e-6));
+    was = lerp(was, min(was, found / capScale), reject);
+#endif
     was *= min(1.0, top / max(has, 1e-6));
     float3 written = max(was, found * least);
     light[p] = pack(written);
@@ -877,7 +944,9 @@ struct Pass {
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
+    raise_outliers: Option<ID3D12PipelineState>,
     air: ID3D12PipelineState,
+    probes: ID3D12PipelineState,
     hold: ID3D12PipelineState,
     hold_f: ID3D12PipelineState,
     reflection: Option<ID3D12PipelineState>,
@@ -930,7 +999,17 @@ fn make(
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
+    let raise_outliers = if std::env::var_os("VICTORY_AMBIENT_PROBE_OUTLIERS")
+        .is_some_and(|v| v == "1")
+    {
+        pipeline("RAISE_OUTLIERS", s!("raise"))
+            .inspect_err(|e| tracing::warn!(%e, "could not build diffuse probe outlier filter"))
+            .ok()
+    } else {
+        None
+    };
     let air = pipeline("AIR", s!("clear_air"))?;
+    let probes = pipeline("AIR", s!("clear_probes"))?;
     let hold = pipeline("HOLD", s!("hold"))?;
     let hold_f = pipeline("HOLDF", s!("hold_f"))?;
     let reflection = specular().and_then(|_| {
@@ -962,7 +1041,9 @@ fn make(
         place,
         gather,
         raise,
+        raise_outliers,
         air,
+        probes,
         hold,
         hold_f,
         reflection,
@@ -1023,6 +1104,10 @@ pub(crate) struct Views {
 /// if it recorded nothing.
 pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     use std::sync::atomic::Ordering;
+    if role == Role::AirProbesFallback {
+        fallback_air_probes_seen();
+        return false;
+    }
     let Some(pass) = pass() else { return false };
     let (level, constant) = if role == Role::Miss {
         let Some(settings) = specular() else {
@@ -1038,7 +1123,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         }
     };
     if role != Role::Radiance
-        && (constant == 0.0 || role == Role::Miss || role == Role::Air)
+        && (constant == 0.0 || matches!(role, Role::Miss | Role::Air | Role::AirProbes))
         && !KEPT.load(Ordering::Relaxed)
     {
         return false;
@@ -1046,6 +1131,17 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
+    let probes_cap = if role == Role::AirProbes {
+        if crate::pipeline::builder_runs() || constant > 0.0 {
+            return false;
+        }
+        match air_probes() {
+            Some(most) => most,
+            None => return false,
+        }
+    } else {
+        0.0
+    };
     if matches!(role, Role::Reflected | Role::ReflectedIn)
         && (constant > 0.0 || reflect_cap() == 0.0)
     {
@@ -1063,6 +1159,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         },
         Role::Reflected | Role::ReflectedIn => &pass.hold,
         Role::ReflectedAlpha => &pass.hold_f,
+        Role::Resolve if !crate::pipeline::builder_runs() => {
+            pass.raise_outliers.as_ref().unwrap_or(&pass.raise)
+        }
         _ => &pass.raise,
     };
     static SAID: Mutex<u32> = Mutex::new(0);
@@ -1091,6 +1190,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[15] = least.to_bits();
     let cap_val = match role {
         Role::Reflected | Role::ReflectedAlpha | Role::ReflectedIn => reflect_cap(),
+        Role::AirProbes => probes_cap,
         _ => air(),
     };
     words[10] = cap_val.to_bits();
@@ -1140,6 +1240,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 views.size[1].div_ceil(8),
                 views.slices.div_ceil(2),
             ),
+            Role::AirProbes => run(
+                &pass.probes,
+                views.size[0].div_ceil(8),
+                views.size[1].div_ceil(8),
+                views.slices.div_ceil(2),
+            ),
+            Role::AirProbesFallback => {}
             Role::Reflected | Role::ReflectedAlpha | Role::ReflectedIn => run(
                 surface,
                 views.size[0].div_ceil(8),

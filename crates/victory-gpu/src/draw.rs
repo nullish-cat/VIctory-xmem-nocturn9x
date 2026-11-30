@@ -4299,6 +4299,20 @@ impl State {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
+            Role::AirProbes => crate::ambient::AIR_PROBES,
+            Role::AirProbesFallback => {
+                return crate::ambient::after(
+                    list,
+                    role,
+                    &Views {
+                        image: D3D12_GPU_DESCRIPTOR_HANDLE::default(),
+                        depth: D3D12_GPU_DESCRIPTOR_HANDLE::default(),
+                        size: [0, 0],
+                        slices: 0,
+                        depth_size: [0, 0],
+                    },
+                );
+            }
             Role::Reflected => crate::ambient::REFLECTIONS,
             Role::ReflectedAlpha => crate::ambient::REFLECTIONS_ALPHA,
             _ => unreachable!(),
@@ -4321,7 +4335,7 @@ impl State {
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         if of.Format.0 != format
             || (seen.Width, seen.Height) != (of.Width, of.Height)
-            || volume != (role == Role::Air)
+            || volume != matches!(role, Role::Air | Role::AirProbes)
         {
             once!(
                 ?role,
