@@ -171,6 +171,80 @@ pub(crate) fn pool_check_code() -> Vec<u8> {
     c
 }
 
+/// Series X UI surface pool size in `0x247AD10`: `mov ecx, 0x4000000` (64 MiB).
+/// With legacy UI scaling enabled for non-4K outputs, the title allocates two
+/// 3840x2160 legacy UI surfaces plus two output-sized targets in this pool
+/// (94 MiB at 1440p, 82 MiB at 1080p/lower; VIctory-NVIDIA#541).
+pub(crate) const UI_POOL: Site = Site {
+    at: 0x247_ad4a,
+    what: "Series X UI surface pool size",
+    bytes: &[0xb9, 0x00, 0x00, 0x00, 0x04],
+};
+
+/// `mov ecx, pool_size` for [`UI_POOL`].
+pub(crate) fn ui_pool_code(width: u32, height: u32) -> Vec<u8> {
+    let pool_size: u32 = if width > 1920 || height > 1080 {
+        0x05e0_0000 // 94 MiB: 2x 3840x2160 + 2x 2560x1440 rounded to 2 MiB
+    } else {
+        0x0520_0000 // 82 MiB: Series S stock pool size (1080p and below)
+    };
+    let mut c = vec![0xb9];
+    c.extend(pool_size.to_le_bytes());
+    c
+}
+
+/// Settings collection copy (`0x1D70750`): last video-block store + `vzeroupper`
+/// (11 bytes). Redirected to [`SETTINGS_CAVE`] so non-4K Series X outputs set
+/// Series S's legacy UI flag (1) and 3840x2160 layout size (VIctory-NVIDIA#541).
+pub(crate) const SETTINGS_COPY: Site = Site {
+    at: 0x1d7_0b98,
+    what: "settings copy legacy UI scaling hook",
+    bytes: &[
+        0xc5, 0xfc, 0x11, 0x86, 0x38, 0x06, 0x00, 0x00, // vmovups [rsi+0x638], ymm0
+        0xc5, 0xf8, 0x77, // vzeroupper
+    ],
+};
+
+/// 59 bytes of `int3` padding between two functions inside `.text`.
+pub(crate) const SETTINGS_CAVE: Site = Site {
+    at: 0x55f_f285,
+    what: "settings copy legacy UI scaling cave",
+    bytes: &[0xcc; 59],
+};
+
+/// Cave payload: replays the store, writes `legacy_ui_flag = 1`,
+/// `legacy_ui_size = 3840x2160`, and `output = width x height`, then jumps
+/// back right after [`SETTINGS_COPY`].
+pub(crate) fn settings_cave_code(width: u32, height: u32) -> Vec<u8> {
+    let pair = |w: u32, h: u32| (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
+    let mut cave = Vec::with_capacity(SETTINGS_CAVE.bytes.len());
+    cave.extend_from_slice(&[0xc5, 0xfe, 0x7f, 0x86, 0x38, 0x06, 0x00, 0x00]); // vmovdqu [rsi+0x638], ymm0
+    cave.extend_from_slice(&[0xc6, 0x86, 0x38, 0x06, 0x00, 0x00, 0x01]); // mov byte [rsi+0x638], 1
+    cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, 3840x2160
+    cave.extend_from_slice(&pair(3840, 2160));
+    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0x00, 0x00]); // mov [rsi+0x63c], rax
+    cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, width x height
+    cave.extend_from_slice(&pair(width, height));
+    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0x00, 0x00]); // mov [rsi+0x654], rax
+    cave.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
+    cave.push(0xe9); // jmp back
+    let next = SETTINGS_CAVE.at + cave.len() + 4;
+    cave.extend_from_slice(&rel(SETTINGS_COPY.at + SETTINGS_COPY.bytes.len(), next));
+    cave
+}
+
+/// `jmp SETTINGS_CAVE` padded with NOPs for [`SETTINGS_COPY`].
+pub(crate) fn settings_copy_code() -> Vec<u8> {
+    let mut c = vec![0x90; SETTINGS_COPY.bytes.len()];
+    c[0] = 0xe9;
+    c[1..5].copy_from_slice(&rel(SETTINGS_CAVE.at, SETTINGS_COPY.at + 5));
+    c
+}
+
+fn ui_scale_enabled() -> bool {
+    std::env::var_os("VICTORY_UI_SCALE").is_none_or(|v| v != "0")
+}
+
 /// The title's own upscaler, its method +0x28f1e70: `mov dword [rcx+90h],
 /// 2/3` (the scale +0x7e9440 renders at).
 pub(crate) const OWN_SCALE: Site = Site {
@@ -333,6 +407,11 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
         if (w, h) != (3840, 2160) {
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+            if ui_scale_enabled() {
+                asked.push((&UI_POOL, ui_pool_code(w, h), format!("{w}x{h}")));
+                asked.push((&SETTINGS_CAVE, settings_cave_code(w, h), format!("{w}x{h} (3840x2160 UI)")));
+                asked.push((&SETTINGS_COPY, settings_copy_code(), format!("{w}x{h} (3840x2160 UI)")));
+            }
         }
     }
     if let Some(s) = asked_render_scale() {
