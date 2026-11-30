@@ -292,6 +292,9 @@ fn hook(hwnd: HWND) {
         }
     }
     super::gameinput::mouse::install(hwnd);
+    // Raw mouse for the gta6-mnk-mod bridge (after `install`: the
+    // last registration of the mouse stands).
+    super::gameinput::mnk::register(hwnd as _);
 }
 
 /// `VICTORY_FULLSCREEN=1` makes the title's window borderless and the size
@@ -345,6 +348,16 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // The gta6-mnk-mod bridge first: `mouse` takes WM_INPUT for
+    // itself. Raw motion, and no cursor while the bridge has control.
+    if message == wm::WM_INPUT {
+        super::gameinput::mnk::on_input(lparam as isize);
+    }
+    if message == wm::WM_SETCURSOR && super::gameinput::mnk::hide_cursor() {
+        // SAFETY: plain call; a null cursor hides it.
+        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        return 1;
+    }
     if let Some(result) = super::gameinput::mouse::window_message(hwnd, message, wparam, lparam) {
         return result;
     }

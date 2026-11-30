@@ -23,6 +23,8 @@ use crate::{HleExport, HleModule};
 
 #[cfg(windows)]
 pub(super) mod mouse;
+#[cfg(windows)]
+pub(crate) mod mnk;
 
 /// The documented errors.
 pub(crate) const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -63,6 +65,16 @@ const DEVICES: usize = PADS + 2;
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
+
+/// The poll period: 2 ms with the gta6-mnk-mod bridge on, so the
+/// stick follows the mouse closely (`mnk`).
+fn poll_period() -> Duration {
+    #[cfg(windows)]
+    if mnk::enabled() {
+        return Duration::from_millis(2);
+    }
+    POLL
+}
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -822,7 +834,7 @@ impl Hub {
         hub.poll();
         std::thread::spawn(move || {
             loop {
-                std::thread::sleep(POLL);
+                std::thread::sleep(poll_period());
                 hub.poll();
             }
         });
@@ -843,9 +855,15 @@ impl Hub {
             let mouse = source.mouse_pad(stand_in_active);
             (pads, keys, mouse)
         };
+        // gta6-mnk-mod (`mnk`): while it has control, its pad is
+        // the stand-in, ahead of every other keyboard mode.
+        #[cfg(windows)]
+        let taken = mnk::pad(&keys, host::focused());
+        #[cfg(not(windows))]
+        let taken = None;
         let events = self
             .state()
-            .poll(&self.devices, self.one_pad, pads, keys, mouse);
+            .poll(&self.devices, self.one_pad, pads, keys, mouse, taken);
         self.deliver(events);
     }
 
@@ -892,13 +910,20 @@ impl State {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         mouse: PadState,
+        taken: Option<PadState>,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         #[allow(unused_mut)]
         let mut keys = keys;
+        // The keyboard device is quiet while `mnk` has control.
+        if taken.is_some() {
+            keys.clear();
+        }
         #[cfg(windows)]
-        let stand_in = if mouse::native_input() {
+        let stand_in = if let Some(pad) = taken {
+            pad
+        } else if mouse::native_input() {
             const WHEEL_HOLD_US: u64 = 55_000;
             let nm = mouse::read_native();
             let in_menu = victory_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed);
@@ -1149,7 +1174,8 @@ extern "system" fn current_reading(
     let hub = hub(this);
     let mut state = hub.state();
     #[cfg(windows)]
-    if kind & GAMEPAD_KIND != 0 && mouse::enabled() && state.slots[FALLBACK].connected {
+    // (Not while `mnk` has control: its pad is the reading.)
+    if kind & GAMEPAD_KIND != 0 && mouse::enabled() && !mnk::taken() && state.slots[FALLBACK].connected {
         let base = state.slots[FALLBACK]
             .history
             .back()
@@ -2049,7 +2075,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         foreground_window().is_some()
     }
 
