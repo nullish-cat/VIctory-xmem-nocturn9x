@@ -156,6 +156,59 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
+    // Fast path for the common single-record ExecuteIndirect (VIctory#3913):
+    // one lane updates the budget and emits the record without group syncs.
+    if (records == 1u && eff_count == 1u) {
+        if (!active) {
+            return;
+        }
+        bool fit = true;
+        if (cost > 0u) {
+            uint before;
+            budget.InterlockedOr(0, 0, before);
+            [allow_uav_condition]
+            while (before < BUDGET) {
+                uint next = (BUDGET - before < cost) ? (REST ? BUDGET : before) : (before + cost);
+                if (next == before) break;
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, next, prev);
+                if (prev == before) break;
+                before = prev;
+            }
+            fit = (before < BUDGET && BUDGET - before >= cost);
+            uint told;
+            if (!fit) {
+                budget.InterlockedAdd(12, 1u, told);
+            }
+            if (cost >= (1u << 22)) {
+                budget.InterlockedMax(16, cost, told);
+            }
+        }
+        if (kind > 2u) {
+            uint was;
+            budget.InterlockedMax(4, asked, was);
+            budget.InterlockedAdd(8, min(asked, 1u << 24), was);
+        }
+        bool over = !fit;
+        if (kind <= 1u) {
+            if (over) {
+                draw_counts = uint2(0, 0);
+            }
+            dst_args.Store2(dst_at, draw_counts);
+            for (uint off = 8u; off < stride; off += 4u) {
+                dst_args.Store(dst_at + off, src_args.Load(src_at + off));
+            }
+        } else {
+            if (over) {
+                groups = uint3(0, 0, 0);
+            }
+            dst_args.Store3(dst_at, groups);
+            for (uint off = 12u; off < stride; off += 4u) {
+                dst_args.Store(dst_at + off, src_args.Load(src_at + off));
+            }
+        }
+        return;
+    }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
     if (active && kind > 2) {
@@ -597,14 +650,14 @@ fn record_clamp(
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
         match around {
-            Around::States(_) => l.ResourceBarrier(&[
-                uav_barrier(),
-                transition(
-                    dst,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                ),
-            ]),
+            // The argument buffer transition orders the clamp's writes before
+            // ExecuteIndirect reads them; the next clamp's initial UAV barrier
+            // orders the separate budget buffer (VIctory#3915).
+            Around::States(_) => l.ResourceBarrier(&[transition(
+                dst,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            )]),
             Around::Named(precise, _) => crate::waits::record(precise, &crate::waits::CLAMPED),
         }
     }

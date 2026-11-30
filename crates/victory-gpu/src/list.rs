@@ -809,6 +809,35 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// `VICTORY_WAIT_SHARE=0` disables omitting consecutive full title waits when
+/// only state/binding opcodes ran since the previous full wait on the same
+/// host list during `thin::translate` (MiniVI#267).
+fn wait_share() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_SHARE").is_none_or(|v| v != "0"))
+}
+
+thread_local! {
+    static QUIET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(windows)]
+fn wait_shared(list: &crate::host::HostList) -> bool {
+    let at = std::ptr::from_ref(list) as usize;
+    match QUIET.get() {
+        Some(q) if q == at => {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::WaitsLeftOut, 1);
+            true
+        }
+        Some(_) => {
+            QUIET.set(Some(at));
+            false
+        }
+        None => false,
+    }
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -828,7 +857,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        }) && (!host.is_empty() || !wait_shared(list))
+        {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
@@ -1615,7 +1645,9 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
     #[cfg(windows)]
     {
         with_state(this, |_, state| state.synced(crate::waits::SHADERS));
-        if let Some(list) = host_list(this) {
+        if let Some(list) = host_list(this)
+            && !wait_shared(list)
+        {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             #[cfg(feature = "diagnostics")]
             crate::waits::count(crate::waits::Count::Syncs);
@@ -2202,9 +2234,12 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
             }
             None => {
                 with_state(this, |_, state| state.synced(crate::waits::SHADERS));
-                let barrier =
-                    unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-                unsafe { list.list.barriers(&[barrier]) };
+                if !wait_shared(list) {
+                    let barrier = unsafe {
+                        std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER)
+                    };
+                    unsafe { list.list.barriers(&[barrier]) };
+                }
             }
         }
     }

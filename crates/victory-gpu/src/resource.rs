@@ -628,8 +628,59 @@ pub(crate) fn family(format: u32) -> u32 {
     }
 }
 
-/// sRGB formats and their linear twins.
-pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
+/// sRGB formats and their linear twins, including block formats (BC1/2/3/7)
+/// for shader views in [`srgb_cast`] (VIctory-NVIDIA#4382).
+pub(crate) const SRGB: [(u32, u32); 7] = [
+    (29, 28),
+    (91, 87),
+    (93, 88),
+    (72, 71),
+    (75, 74),
+    (78, 77),
+    (99, 98),
+];
+
+/// Whether the host supports `CastingFullyTypedFormatSupported` (D3D12 Options12).
+#[cfg(windows)]
+fn fully_typed_casts_supported() -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS3, D3D12_FEATURE_DATA_D3D12_OPTIONS3,
+    };
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let Some(host) = crate::host::host() else {
+            return false;
+        };
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        // SAFETY: queries D3D12_OPTIONS3 into our stack struct of its exact size.
+        let ok = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS3,
+                (&raw mut o).cast(),
+                size_of_val(&o) as u32,
+            )
+        }
+        .is_ok();
+        ok && o.CastingFullyTypedFormatSupported.as_bool()
+    })
+}
+
+/// Whether a shader view of a typed host texture in `own` keeps the title's
+/// format `view` (the other half of its sRGB pair) so the GPU performs sRGB
+/// conversion instead of reading raw bytes as linear. `VICTORY_SRGB_CASTS=0`
+/// restores the legacy texture-format fallback.
+#[cfg(windows)]
+pub(crate) fn srgb_cast(own: u32, view: u32) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SRGB_CASTS").is_none_or(|v| v != "0")
+    });
+    enabled
+        && SRGB
+            .iter()
+            .any(|&(s, l)| (s, l) == (view, own) || (s, l) == (own, view))
+        && fully_typed_casts_supported()
+}
 
 /// The format a view of a title texture must name when its host copy is
 /// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if

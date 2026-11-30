@@ -591,7 +591,7 @@ impl Layout {
     /// shortcut: no addressing for MSAA; titles render those on the host
     /// GPU. Add the sample patterns (`*_2xaa` to `*_8xaa`) when a title
     /// copies one through the CPU.
-    pub(crate) fn addressable(&self) -> bool {
+    pub fn addressable(&self) -> bool {
         self.desc.swizzle == Swizzle::LINEAR || self.flips.is_some()
     }
 

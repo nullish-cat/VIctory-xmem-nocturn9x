@@ -113,8 +113,9 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    WaitsLeftOut,
 }
-const COUNTERS: usize = C::IndirectBounded as usize + 1;
+const COUNTERS: usize = C::WaitsLeftOut as usize + 1;
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -1341,6 +1342,7 @@ pub(crate) fn log(frames: f64) {
         group_waits = crate::two(c[C::WaitsForGroups as usize]),
         buffer_waits = crate::two(c[C::WaitsForBuffers as usize]),
         indirect_bounded = crate::two(c[C::IndirectBounded as usize]),
+        waits_left_out = crate::two(c[C::WaitsLeftOut as usize]),
         "shader_waits"
     );
     let mut submitters = std::mem::take(&mut *SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner()));

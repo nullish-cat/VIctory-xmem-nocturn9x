@@ -2993,8 +2993,21 @@ fn land() {
 /// it), resets their lists and looks at what queues stand at: both take locks
 /// that a thread waiting for a landing may hold, so the landing thread
 /// leaves them to this one.
+/// True once `victory-late-wait` ([`late_helper`]) has started and will drain
+/// landed command lists on every landing poke (VIctory-NVIDIA#4396).
+static LATE_HELPER_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether [`Host::send_late`] leaves resetting landed command lists to
+/// [`late_helper`] instead of recycling them synchronously on the submitting
+/// thread (`VICTORY_ASYNC_LAND=0` restores inline recycling).
+fn async_land() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_LAND").is_none_or(|v| v != "0"))
+}
+
 fn late_helper() {
     crate::cores::keep_on_fast_cores("victory-late-wait");
+    LATE_HELPER_UP.store(true, Ordering::Release);
     loop {
         {
             let mut line = line();
@@ -3896,8 +3909,10 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
+        if !(async_land() && LATE_HELPER_UP.load(Ordering::Acquire)) {
+            let _landing = crate::timeline::span("landed lists reset and given back");
+            land();
+        }
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a

@@ -2705,13 +2705,25 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => null_for(&view, self.at(index)),
-            None => null_view(self.at(index)),
-        }
+        let kept = match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) => {
+                // Use a neutral stand-in for texture SRVs when unmaking a slot so
+                // YCoCg/BC5 foliage doesn't flash bright green while streaming (#37).
+                if let Some(neutral) = neutral_for(&view, self.at(index)) {
+                    Some(neutral)
+                } else {
+                    null_for(&view, self.at(index));
+                    None
+                }
+            }
+            None => {
+                null_view(self.at(index));
+                None
+            }
+        };
         self.put(index);
         self.clear_twin(index);
-        self.keep(index, None);
+        self.keep(index, kept);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
@@ -4497,7 +4509,9 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     if let Some(format) = format
         && !typeless
     {
-        *format = d.Format;
+        if unordered || !crate::resource::srgb_cast(own, view) {
+            *format = d.Format;
+        }
     }
     true
 }
