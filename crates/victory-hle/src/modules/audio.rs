@@ -332,6 +332,14 @@ struct Voice {
     trace: Trace,
 }
 
+impl Voice {
+    fn append_pcm(&mut self, pcm: &[i16], channels: usize) {
+        let skipped = (self.skip * channels).min(pcm.len());
+        self.skip -= skipped / channels;
+        self.pcm.extend(&pcm[skipped..]);
+    }
+}
+
 /// What a voice did, for the debug log when it is disabled.
 struct Trace {
     since: Instant,
@@ -560,7 +568,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
             if let Some(decoder) = &mut voice.decoder {
                 let mut tail = Vec::new();
                 decoder.flush(&mut tail);
-                voice.pcm.extend(tail);
+                voice.append_pcm(&tail, channels);
             }
             voice.ended = true;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
@@ -580,11 +588,13 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let mut at = context.field(2, 0, 26) as usize;
-    if at < 32 {
-        at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
-    }
-    let Some(frame) = xma::read_frame(data, at) else {
+    let at = context.field(2, 0, 26) as usize;
+    let start = if at < 32 {
+        xma::first_frame_from_packet(data, 0)
+    } else {
+        Some(at)
+    };
+    let Some(frame) = start.and_then(|start| xma::read_frame(data, start)) else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
@@ -599,7 +609,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
-                at,
+                at = frame.start,
                 bits = frame.bits,
                 head = ?&frame.data[..frame.data.len().min(8)],
                 %e,
@@ -622,11 +632,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
             context.set_field(0, 12, 8, loops - 1);
         }
     }
-    // What is still to skip is this frame's (the stream's first, or a
-    // loop's first when it is its last too).
-    let skip = (voice.skip * channels).min(pcm.len());
-    voice.skip -= skip / channels;
-    voice.pcm.extend(&pcm[skip..]);
+    voice.append_pcm(&pcm, channels);
     if looping {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.

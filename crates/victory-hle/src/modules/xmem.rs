@@ -81,15 +81,27 @@ pub(crate) extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    virtual_alloc_aligned(base, size, kind, flags, protect, 0)
+}
+
+fn virtual_alloc_aligned(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+    min_alignment: usize,
+) -> *mut c_void {
     let (lowest, highest) = address_range(flags);
+    let base_align = if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
+        2 * MIB
+    } else {
+        0
+    };
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
-        Alignment: if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
-            2 * MIB
-        } else {
-            0
-        },
+        Alignment: base_align.max(min_alignment),
     };
     let asked = protect;
     let mut protect = match protect & HOST_PROTECTION {
@@ -130,7 +142,7 @@ pub(crate) extern "system" fn XMemVirtualAlloc(
         size
     };
     if spanned {
-        requirements.Alignment = victory_gpu::um::CELL;
+        requirements.Alignment = requirements.Alignment.max(victory_gpu::um::CELL);
     }
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
@@ -164,7 +176,9 @@ pub(crate) extern "system" fn XMemVirtualAlloc(
         )
     };
     if at.is_null() {
-        let error = std::io::Error::last_os_error();
+        // SAFETY: captures the OS error from VirtualAlloc2 before logging.
+        let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        let error = std::io::Error::from_raw_os_error(code as i32);
         if kind & MEM_COMMIT != 0 {
             commit_refused(size, "virtual memory", error);
         } else {
@@ -176,6 +190,8 @@ pub(crate) extern "system" fn XMemVirtualAlloc(
                 "XMemVirtualAlloc refused"
             );
         }
+        // SAFETY: restores the original allocation error for the caller.
+        unsafe { windows_sys::Win32::Foundation::SetLastError(code) };
     }
     if base.is_null() {
         tracing::debug!(
@@ -438,12 +454,15 @@ pub(crate) extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> 
         }
     }
     if attributes & ALLOC_32BIT != 0 {
-        return XMemVirtualAlloc(
+        let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f).max(4);
+        let min_alignment = if align > PAGE { align } else { 0 };
+        return virtual_alloc_aligned(
             std::ptr::null_mut(),
             size,
             MEM_RESERVE | MEM_COMMIT,
             GRAPHICS | ADDRESS_32BIT,
             PAGE_READWRITE,
+            min_alignment,
         );
     }
     let Some(layout) = layout(size, attributes) else {

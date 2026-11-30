@@ -63,6 +63,22 @@ pub fn packet(data: &[u8], index: usize) -> Option<Packet> {
     })
 }
 
+/// Finds the first frame start at or after `index`, following this stream's packet chain.
+pub fn first_frame_from_packet(data: &[u8], mut index: usize) -> Option<usize> {
+    loop {
+        let header = packet(data, index)?;
+        if header.frames != 0 {
+            let in_packet = HEADER_BITS + header.first_frame_bit as usize;
+            if in_packet >= PACKET_BITS {
+                return None;
+            }
+            let start = index.checked_mul(PACKET_BITS)?.checked_add(in_packet)?;
+            return (start / 8 < data.len()).then_some(start);
+        }
+        index += 1 + header.skip as usize;
+    }
+}
+
 /// One frame's bits gathered out of its packets.
 #[derive(Debug, Clone)]
 pub struct Frame {
@@ -182,16 +198,9 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
         || (last && end / PACKET_BITS == index)
         || ends_in_packet_without_frames
     {
-        // The next frame begins in the next packet of this stream that has one;
-        // a packet with none (a frame spans all of it) holds no start.
-        let mut next =
-            (end - 1) / PACKET_BITS + 1 + packet(data, (end - 1) / PACKET_BITS)?.skip as usize;
-        let mut header = packet(data, next)?;
-        while header.frames == 0 {
-            next += 1 + header.skip as usize;
-            header = packet(data, next)?;
-        }
-        end = next * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
+        let previous = (end - 1) / PACKET_BITS;
+        let next = previous + 1 + packet(data, previous)?.skip as usize;
+        end = first_frame_from_packet(data, next)?;
     }
     (end / 8 < data.len()).then_some(end)
 }

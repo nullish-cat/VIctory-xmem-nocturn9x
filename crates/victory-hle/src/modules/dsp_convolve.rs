@@ -1,119 +1,230 @@
 //! Partitioned frequency-domain convolution for the console's audio DSP,
 //! kept host-independent so its arithmetic is covered on every platform.
 //!
-//! The console hands the impulse response to `XDspActivate` already in its
-//! frequency-domain layout: a run of complex (real, imaginary) float pairs,
-//! split into filter blocks of `blockFrameCount` pairs each. A stereo IR
-//! holds one such run per channel. Each block is the spectrum of one
-//! time-domain slice of the filter; a real slice of `block` samples has
-//! `block + 1` unique bins of a `2 * block` point FFT, of which the console
-//! stores the first `block` (the Nyquist bin is dropped). The missing half
-//! is reconstructed by conjugate symmetry before an inverse transform.
+//! Every signal here is real, so each `2 * block`-point transform runs as a
+//! `block`-point complex radix-2 FFT (even samples in `re`, odd samples in
+//! `im`) with contiguous per-stage twiddles and AVX2 dispatch where available
+//! (ported from VIctory-NVIDIA#4433). Scratch buffers are reused per stream
+//! so `process()` performs zero heap allocations on the submit thread.
 
-const TAU: f32 = std::f32::consts::TAU;
+/// Precomputed radix-2 tables for a `b`-point complex FFT and its
+/// `2 * b`-point real-signal split/merge step.
+struct RealFftPlan {
+    b: usize,
+    twiddle_re: Vec<f32>,
+    twiddle_im: Vec<f32>,
+    rev: Vec<u16>,
+    split_re: Vec<f32>,
+    split_im: Vec<f32>,
+}
 
+impl RealFftPlan {
+    fn new(b: usize) -> Self {
+        debug_assert!(b.is_power_of_two() && b >= 2);
+        let n = b * 2;
+        let bits = b.trailing_zeros();
+        let rev = (0..b)
+            .map(|i| (i.reverse_bits() >> (usize::BITS - bits)) as u16)
+            .collect();
+        let turn = |k: usize, len: usize| {
+            let a = -2.0 * std::f64::consts::PI * k as f64 / len as f64;
+            (a.cos() as f32, a.sin() as f32)
+        };
+        let (twiddle_re, twiddle_im) =
+            std::iter::successors(Some(2usize), |&len| (len < b).then_some(len * 2))
+                .flat_map(|len| (0..len / 2).map(move |k| turn(k, len)))
+                .unzip();
+        let (split_re, split_im) = (0..b).map(|k| turn(k, n)).unzip();
+        Self {
+            b,
+            twiddle_re,
+            twiddle_im,
+            rev,
+            split_re,
+            split_im,
+        }
+    }
+
+    /// In-place `b`-point complex FFT; `INVERSE` flips the exponent sign and does not scale.
+    #[inline(always)]
+    fn run_complex<const INVERSE: bool>(&self, re: &mut [f32], im: &mut [f32]) {
+        let b = self.b;
+        for i in 0..b {
+            let j = self.rev[i] as usize;
+            if i < j {
+                re.swap(i, j);
+                im.swap(i, j);
+            }
+        }
+        let mut len = 2;
+        while len <= b {
+            let half = len / 2;
+            let wr = &self.twiddle_re[half - 1..][..half];
+            let wi = &self.twiddle_im[half - 1..][..half];
+            for (re_chunk, im_chunk) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+                let (are, bre) = re_chunk.split_at_mut(half);
+                let (aim, bim) = im_chunk.split_at_mut(half);
+                let lanes = are
+                    .iter_mut()
+                    .zip(aim)
+                    .zip(bre.iter_mut().zip(bim))
+                    .zip(wr.iter().zip(wi));
+                for (((ar, ai), (br, bi)), (&cr, &s)) in lanes {
+                    let ci = if INVERSE { -s } else { s };
+                    let (tr, ti) = (*br * cr - *bi * ci, *br * ci + *bi * cr);
+                    *br = *ar - tr;
+                    *bi = *ai - ti;
+                    *ar += tr;
+                    *ai += ti;
+                }
+            }
+            len *= 2;
+        }
+    }
+
+    /// Bins `0..b` (and Nyquist bin `b` in `out_nyq`) of the `2 * b`-point
+    /// forward FFT of `samples` (length `<= 2 * b`, even, zero-padded to `2 * b`).
+    #[inline(always)]
+    fn forward_real(
+        &self,
+        samples: &[f32],
+        scratch_re: &mut [f32],
+        scratch_im: &mut [f32],
+        out_re: &mut [f32],
+        out_im: &mut [f32],
+    ) -> f32 {
+        let b = self.b;
+        scratch_re[..b].fill(0.0);
+        scratch_im[..b].fill(0.0);
+        let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+        for (pair, (r, i)) in samples
+            .chunks_exact(2)
+            .zip(scratch_re[..b].iter_mut().zip(scratch_im[..b].iter_mut()))
+        {
+            *r = clean(pair[0]);
+            *i = clean(pair[1]);
+        }
+        self.run_complex::<false>(&mut scratch_re[..b], &mut scratch_im[..b]);
+        let nyq = scratch_re[0] - scratch_im[0];
+        for k in 0..b {
+            let j = (b - k) % b;
+            let (even_re, even_im) = (
+                0.5 * (scratch_re[k] + scratch_re[j]),
+                0.5 * (scratch_im[k] - scratch_im[j]),
+            );
+            let (odd_re, odd_im) = (
+                0.5 * (scratch_im[k] + scratch_im[j]),
+                0.5 * (scratch_re[j] - scratch_re[k]),
+            );
+            let (wr, wi) = (self.split_re[k], self.split_im[k]);
+            out_re[k] = even_re + odd_re * wr - odd_im * wi;
+            out_im[k] = even_im + odd_re * wi + odd_im * wr;
+        }
+        nyq
+    }
+
+    /// Inverse `2 * b`-point real FFT from bins `0..b` plus Nyquist bin `nyq`,
+    /// writing all `2 * b` scaled time-domain samples into `out` (`scale = 1 / (2 * b)`).
+    #[inline(always)]
+    fn inverse_real(
+        &self,
+        yr: &[f32],
+        yi: &[f32],
+        nyq: f32,
+        scratch_re: &mut [f32],
+        scratch_im: &mut [f32],
+        out: &mut [f32],
+    ) {
+        let b = self.b;
+        let scale = 0.5 / b as f32;
+        // k = 0 uses DC (yr[0]) and Nyquist (nyq)
+        scratch_re[0] = yr[0] + nyq;
+        scratch_im[0] = yr[0] - nyq;
+        for k in 1..b {
+            let (mr, mi) = (yr[b - k], -yi[b - k]);
+            let (even_re, even_im) = (yr[k] + mr, yi[k] + mi);
+            let (diff_re, diff_im) = (yr[k] - mr, yi[k] - mi);
+            let (wr, wi) = (self.split_re[k], -self.split_im[k]);
+            let (odd_re, odd_im) = (diff_re * wr - diff_im * wi, diff_re * wi + diff_im * wr);
+            scratch_re[k] = even_re - odd_im;
+            scratch_im[k] = even_im + odd_re;
+        }
+        self.run_complex::<true>(&mut scratch_re[..b], &mut scratch_im[..b]);
+        for ((pair, &r), &i) in out
+            .chunks_exact_mut(2)
+            .zip(&scratch_re[..b])
+            .zip(&scratch_im[..b])
+        {
+            pair[0] = r * scale;
+            pair[1] = i * scale;
+        }
+    }
+}
+
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Complex {
     re: f32,
     im: f32,
 }
 
+#[cfg(test)]
 impl Complex {
     fn new(re: f32, im: f32) -> Self {
         Self { re, im }
     }
+}
 
-    fn conj(self) -> Self {
-        Self {
-            re: self.re,
-            im: -self.im,
+#[cfg(test)]
+fn fft(data: &mut [Complex], inverse: bool) {
+    let n = data.len();
+    let plan = RealFftPlan::new(n);
+    let mut re: Vec<f32> = data.iter().map(|c| c.re).collect();
+    let mut im: Vec<f32> = data.iter().map(|c| c.im).collect();
+    if inverse {
+        plan.run_complex::<true>(&mut re, &mut im);
+        let by = 1.0 / n as f32;
+        for (dst, (r, i)) in data.iter_mut().zip(re.into_iter().zip(im)) {
+            *dst = Complex::new(r * by, i * by);
         }
-    }
-
-    fn add(self, other: Self) -> Self {
-        Self {
-            re: self.re + other.re,
-            im: self.im + other.im,
-        }
-    }
-
-    fn sub(self, other: Self) -> Self {
-        Self {
-            re: self.re - other.re,
-            im: self.im - other.im,
-        }
-    }
-
-    fn mul(self, other: Self) -> Self {
-        Self {
-            re: self.re * other.re - self.im * other.im,
-            im: self.re * other.im + self.im * other.re,
-        }
-    }
-
-    fn scale(self, by: f32) -> Self {
-        Self {
-            re: self.re * by,
-            im: self.im * by,
+    } else {
+        plan.run_complex::<false>(&mut re, &mut im);
+        for (dst, (r, i)) in data.iter_mut().zip(re.into_iter().zip(im)) {
+            *dst = Complex::new(r, i);
         }
     }
 }
 
-/// In-place radix-2 FFT. `inverse` uses the opposite sign and divides by N.
-fn fft(data: &mut [Complex], inverse: bool) {
-    let n = data.len();
-    debug_assert!(n.is_power_of_two() && n > 1);
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            data.swap(i, j);
-        }
-    }
-    let mut len = 2;
-    while len <= n {
-        let angle = if inverse {
-            TAU / len as f32
-        } else {
-            -TAU / len as f32
-        };
-        let step = Complex::new(angle.cos(), angle.sin());
-        for start in (0..n).step_by(len) {
-            let mut twiddle = Complex::new(1.0, 0.0);
-            for k in 0..len / 2 {
-                let even = data[start + k];
-                let odd = data[start + k + len / 2].mul(twiddle);
-                data[start + k] = even.add(odd);
-                data[start + k + len / 2] = even.sub(odd);
-                twiddle = twiddle.mul(step);
-            }
-        }
-        len *= 2;
-    }
-    if inverse {
-        let by = 1.0 / n as f32;
-        for value in data.iter_mut() {
-            *value = value.scale(by);
-        }
-    }
+/// Flat SoA spectrum storage for `parts` blocks of `block` complex bins + Nyquist.
+struct ChannelState {
+    parts: usize,
+    head: usize,
+    quiet: usize,
+    /// Filter spectra: `[part * block + bin]` and `[part]` for Nyquist.
+    h_re: Vec<f32>,
+    h_im: Vec<f32>,
+    h_nyq: Vec<f32>,
+    /// Ring of past input spectra: `[slot * block + bin]` and `[slot]` for Nyquist.
+    x_re: Vec<f32>,
+    x_im: Vec<f32>,
+    x_nyq: Vec<f32>,
+    /// Overlap-add tail from the previous output block.
+    tail: Vec<f32>,
 }
 
 /// One stream's convolution state.
 pub(crate) struct Convolver {
     block: usize,
-    fft_len: usize,
     channels: usize,
-    /// [channel][filter block][spectrum]
-    filters: Vec<Vec<Vec<Complex>>>,
-    /// Past input spectra, newest first: [channel][history][spectrum].
-    history: Vec<Vec<Vec<Complex>>>,
-    /// Samples carried from one output block to the next.
-    tail: Vec<Vec<f32>>,
+    plan: RealFftPlan,
+    state: Vec<ChannelState>,
+    /// Reusable per-call scratch buffers (zero heap allocation during `process`).
+    in_buf: Vec<f32>,
+    scratch_re: Vec<f32>,
+    scratch_im: Vec<f32>,
+    sum_re: Vec<f32>,
+    sum_im: Vec<f32>,
+    time_buf: Vec<f32>,
 }
 
 impl Convolver {
@@ -126,95 +237,98 @@ impl Convolver {
         channels: usize,
         stereo_ir: bool,
     ) -> Option<Self> {
-        if !block.is_power_of_two() || block == 0 || !(1..=2).contains(&channels) {
+        if !block.is_power_of_two() || block < 2 || !(1..=2).contains(&channels) {
             return None;
         }
-        let fft_len = block * 2;
         let pairs = ir_floats / 2;
         let mut blocks = pairs / block;
         if blocks == 0 || ir.len() < ir_floats * if stereo_ir { channels } else { 1 } {
             return None;
         }
-        // The title's IRs end in one partition that is not a filter: it
-        // starts with the word 0xfffface1 (not a number as a float), seen in
-        // every IR of build 1.0.2.1, 2,048 floats before `ir_floats` ends.
-        // The filter is the partitions before the first such one.
-        let ends = |at: usize| ir.get(at).is_some_and(|v| v.to_bits() == 0xffff_ace1 || !v.is_finite());
+        let ends =
+            |at: usize| ir.get(at).is_some_and(|v| v.to_bits() == 0xffff_ace1 || !v.is_finite());
         if let Some(first) = (0..blocks).find(|&filter| ends(filter * block * 2)) {
             blocks = first;
             if blocks == 0 {
                 return None;
             }
         }
-        let mut filters = Vec::new();
+        let plan = RealFftPlan::new(block);
+        let mut scratch_re = vec![0.0f32; block];
+        let mut scratch_im = vec![0.0f32; block];
+        let mut yr = vec![0.0f32; block];
+        let mut yi = vec![0.0f32; block];
+        let mut time_buf = vec![0.0f32; block * 2];
+        let mut state = Vec::with_capacity(channels);
         for channel in 0..channels {
             let source = if stereo_ir { channel } else { 0 };
             let base = source * ir_floats;
-            let mut per_block = Vec::with_capacity(blocks);
+            let mut h_re = vec![0.0f32; blocks * block];
+            let mut h_im = vec![0.0f32; blocks * block];
+            let mut h_nyq = vec![0.0f32; blocks];
             for filter in 0..blocks {
                 let at = base + filter * block * 2;
                 let stored = &ir[at..at + block * 2];
-                let mut spectrum = vec![Complex::default(); fft_len];
+                let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
                 for (bin, pair) in stored.as_chunks::<2>().0.iter().enumerate() {
-                    // A stray word that is not a number would make every
-                    // output sample infinite: it counts as zero.
-                    let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
-                    spectrum[bin] = Complex::new(clean(pair[0]), clean(pair[1]));
+                    yr[bin] = clean(pair[0]);
+                    yi[bin] = if bin == 0 { 0.0 } else { clean(pair[1]) };
                 }
-                // Bin `block` (Nyquist) was not stored; the upper half is
-                // the conjugate mirror of the lower half.
-                for bin in 1..block {
-                    spectrum[fft_len - bin] = spectrum[bin].conj();
-                }
-                // The title's partitions are windows of 2 * `block` samples
-                // a `block` apart (each one's second half is the next one's
-                // first: measured on build 1.0.2.1's IRs). The overlap-add
-                // below wants `block` samples zero-padded: keep the first
-                // half of each window, the next partition holds the rest.
-                fft(&mut spectrum, true);
-                for sample in &mut spectrum[block..] {
-                    *sample = Complex::default();
-                }
-                for sample in &mut spectrum[..block] {
-                    *sample = Complex::new(sample.re, 0.0);
-                }
-                fft(&mut spectrum, false);
-                per_block.push(spectrum);
+                // Reconstruct time-domain slice, keep the first `block` samples
+                // zero-padded for overlap-add, then transform back to frequency domain.
+                plan.inverse_real(&yr, &yi, 0.0, &mut scratch_re, &mut scratch_im, &mut time_buf);
+                let slot = filter * block;
+                h_nyq[filter] = plan.forward_real(
+                    &time_buf[..block],
+                    &mut scratch_re,
+                    &mut scratch_im,
+                    &mut h_re[slot..slot + block],
+                    &mut h_im[slot..slot + block],
+                );
             }
-            filters.push(per_block);
+            state.push(ChannelState {
+                parts: blocks,
+                head: 0,
+                quiet: blocks,
+                h_re,
+                h_im,
+                h_nyq,
+                x_re: vec![0.0f32; blocks * block],
+                x_im: vec![0.0f32; blocks * block],
+                x_nyq: vec![0.0f32; blocks],
+                tail: vec![0.0f32; block],
+            });
         }
-        let history = (0..channels)
-            .map(|_| vec![vec![Complex::default(); fft_len]; blocks])
-            .collect();
-        let tail = vec![vec![0.0; block]; channels];
         Some(Self {
             block,
-            fft_len,
             channels,
-            filters,
-            history,
-            tail,
+            plan,
+            state,
+            in_buf: vec![0.0f32; block],
+            scratch_re,
+            scratch_im,
+            sum_re: vec![0.0f32; block],
+            sum_im: vec![0.0f32; block],
+            time_buf,
         })
     }
 
     /// Clears the block history, for the tests.
     #[cfg(test)]
     pub(crate) fn reset(&mut self) {
-        for channel in &mut self.history {
-            for spectrum in channel {
-                spectrum.fill(Complex::default());
-            }
-        }
-        for tail in &mut self.tail {
-            tail.fill(0.0);
+        for ch in &mut self.state {
+            ch.head = 0;
+            ch.quiet = ch.parts;
+            ch.x_re.fill(0.0);
+            ch.x_im.fill(0.0);
+            ch.x_nyq.fill(0.0);
+            ch.tail.fill(0.0);
         }
     }
 
     /// Convolves one block. `input` and `output` are interleaved unless the
     /// matching deinterleaved flag is set; `gains` is `[begin, end]`, ramped
     /// linearly over the block as the console command specifies.
-    // shortcut: the block's FFT scratch is allocated per call; reuse one
-    // buffer per stream once the title's block rate makes that worthwhile.
     pub(crate) fn process(
         &mut self,
         input: &[f32],
@@ -227,46 +341,123 @@ impl Convolver {
         if input.len() < needed || output.len() < needed {
             return false;
         }
-        for channel in 0..self.channels {
-            let mut spectrum = vec![Complex::default(); self.fft_len];
-            for (frame, slot) in spectrum.iter_mut().take(self.block).enumerate() {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU supports AVX2.
+            unsafe {
+                self.process_avx2(input, output, gains, deinterleaved_input, deinterleaved_output);
+            }
+            return true;
+        }
+        self.process_inner(input, output, gains, deinterleaved_input, deinterleaved_output);
+        true
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn process_avx2(
+        &mut self,
+        input: &[f32],
+        output: &mut [f32],
+        gains: [f32; 2],
+        deinterleaved_input: bool,
+        deinterleaved_output: bool,
+    ) {
+        self.process_inner(input, output, gains, deinterleaved_input, deinterleaved_output);
+    }
+
+    #[inline(always)]
+    fn process_inner(
+        &mut self,
+        input: &[f32],
+        output: &mut [f32],
+        gains: [f32; 2],
+        deinterleaved_input: bool,
+        deinterleaved_output: bool,
+    ) {
+        let b = self.block;
+        let channels = self.channels;
+        let step = (gains[1] - gains[0]) / b as f32;
+        for channel in 0..channels {
+            let mut silent = true;
+            for frame in 0..b {
                 let index = if deinterleaved_input {
-                    channel * self.block + frame
+                    channel * b + frame
                 } else {
-                    frame * self.channels + channel
+                    frame * channels + channel
                 };
-                *slot = Complex::new(input[index], 0.0);
-            }
-            fft(&mut spectrum, false);
-            let history = &mut self.history[channel];
-            history.rotate_right(1);
-            history[0] = spectrum;
-
-            let mut sum = vec![Complex::default(); self.fft_len];
-            for (past, filter) in history.iter().zip(&self.filters[channel]) {
-                for (total, (x, h)) in sum.iter_mut().zip(past.iter().zip(filter)) {
-                    *total = total.add(x.mul(*h));
+                let v = input[index];
+                let clean = if v.is_finite() { v } else { 0.0 };
+                if clean != 0.0 {
+                    silent = false;
                 }
+                self.in_buf[frame] = clean;
             }
-            fft(&mut sum, true);
-
-            let step = (gains[1] - gains[0]) / self.block as f32;
-            let (tail, filter) = (&mut self.tail[channel], &mut sum);
-            for frame in 0..self.block {
-                let wet = filter[frame].re + tail[frame];
+            let ch = &mut self.state[channel];
+            ch.head = (ch.head + 1) % ch.parts;
+            let slot = ch.head * b;
+            if silent {
+                ch.quiet = ch.quiet.saturating_add(1);
+                ch.x_re[slot..slot + b].fill(0.0);
+                ch.x_im[slot..slot + b].fill(0.0);
+                ch.x_nyq[ch.head] = 0.0;
+                if ch.quiet > ch.parts {
+                    for frame in 0..b {
+                        let index = if deinterleaved_output {
+                            channel * b + frame
+                        } else {
+                            frame * channels + channel
+                        };
+                        output[index] = ch.tail[frame] * (gains[0] + step * frame as f32);
+                    }
+                    ch.tail.fill(0.0);
+                    continue;
+                }
+            } else {
+                ch.quiet = 0;
+                ch.x_nyq[ch.head] = self.plan.forward_real(
+                    &self.in_buf,
+                    &mut self.scratch_re,
+                    &mut self.scratch_im,
+                    &mut ch.x_re[slot..slot + b],
+                    &mut ch.x_im[slot..slot + b],
+                );
+            }
+            self.sum_re.fill(0.0);
+            self.sum_im.fill(0.0);
+            let mut sum_nyq = 0.0f32;
+            for k in 0..ch.parts {
+                let x_idx = (ch.head + ch.parts - k) % ch.parts;
+                let x = x_idx * b;
+                let h = k * b;
+                let (xr, xi) = (&ch.x_re[x..x + b], &ch.x_im[x..x + b]);
+                let (hr, hi) = (&ch.h_re[h..h + b], &ch.h_im[h..h + b]);
+                for bin in 0..b {
+                    self.sum_re[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
+                    self.sum_im[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
+                }
+                sum_nyq += ch.x_nyq[x_idx] * ch.h_nyq[k];
+            }
+            self.plan.inverse_real(
+                &self.sum_re,
+                &self.sum_im,
+                sum_nyq,
+                &mut self.scratch_re,
+                &mut self.scratch_im,
+                &mut self.time_buf,
+            );
+            for frame in 0..b {
+                let wet = self.time_buf[frame] + ch.tail[frame];
                 let gain = gains[0] + step * frame as f32;
                 let index = if deinterleaved_output {
-                    channel * self.block + frame
+                    channel * b + frame
                 } else {
-                    frame * self.channels + channel
+                    frame * channels + channel
                 };
                 output[index] = wet * gain;
             }
-            for frame in 0..self.block {
-                tail[frame] = filter[self.block + frame].re;
-            }
+            ch.tail.copy_from_slice(&self.time_buf[b..b * 2]);
         }
-        true
     }
 }
 

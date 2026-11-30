@@ -1337,7 +1337,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
+        Some(tables) => unpack_bcpack(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
@@ -1396,6 +1396,75 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             }
         }
     })
+}
+
+/// Fast BCPack unpacking (`VICTORY_BCPACK_FAST=0` reverts to scalar single-thread decode).
+fn bcpack_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BCPACK_FAST").is_none_or(|v| v != "0"))
+}
+
+fn unpack_bcpack(bc: u8, source: &[u8], out: &mut [u8], tables: &Tables) -> Result<(), bcpack::Error> {
+    if !bcpack_fast() {
+        return bcpack::decode(bc, source, out, tables);
+    }
+    let _below = BelowNormal::now();
+    bcpack::unpack(bc, source, out, tables, bcpack_helpers())
+}
+
+fn bcpack_helpers() -> Option<&'static bcpack::Pool> {
+    static POOL: OnceLock<bcpack::Pool> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let n = std::thread::available_parallelism()
+            .map_or(1, |n| n.get() / 4)
+            .clamp(1, 4);
+        let pool = bcpack::Pool::new(n, "dstorage bcpack", below_normal);
+        tracing::info!(helpers = pool.threads(), "dstorage: BCPack helpers (VICTORY_BCPACK_FAST)");
+        pool
+    });
+    (pool.threads() > 0).then_some(pool)
+}
+
+fn below_normal() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: a plain call on the calling thread's pseudo handle.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    }
+}
+
+struct BelowNormal(Option<i32>);
+
+impl BelowNormal {
+    fn now() -> BelowNormal {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+            // SAFETY: a plain query of the calling thread.
+            let before = unsafe { GetThreadPriority(GetCurrentThread()) };
+            if before == i32::MAX {
+                return BelowNormal(None);
+            }
+            below_normal();
+            return BelowNormal(Some(before));
+        }
+        #[cfg(not(windows))]
+        BelowNormal(None)
+    }
+}
+
+impl Drop for BelowNormal {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(before) = self.0 {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+            // SAFETY: restores the calling thread's prior priority.
+            unsafe { SetThreadPriority(GetCurrentThread(), before) };
+        }
+    }
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If
