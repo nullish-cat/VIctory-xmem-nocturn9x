@@ -30,6 +30,20 @@ mod halves;
 
 type Why = &'static str;
 
+/// Enable guarded DPP pixel quad reads with `1`, or those reads plus pixel
+/// `ds_swizzle` quad reads with `2`. Off by default.
+pub fn quad_guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var_os("VICTORY_QUAD_GUARD").is_some_and(|v| v == "1" || v == "2")
+    })
+}
+
+fn quad_guard_swizzle_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_QUAD_GUARD").is_some_and(|v| v == "2"))
+}
+
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -2938,55 +2952,23 @@ impl<'a> Lower<'a> {
         let float = matches!(op, Op::AddF | Op::MinF | Op::MaxF);
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
         let arg = if float { self.as_float(x) } else { x };
+        // Two console waves in one host wave (a wave32 program on a 64-lane
+        // host wave, see [`Lower::host_half`]): each half reduces its own
+        // (Marvisak/VIctory#3556, 4f4e98d9).
+        let r = match self.host_half() {
+            Some(upper) => {
+                let id = self.s.m.i32(ident);
+                let id = if float { self.as_float(id) } else { id };
+                let lo = self.s.m.select(c, upper, id, arg);
+                let hi = self.s.m.select(c, upper, arg, id);
+                let lo = self.wave_reduce(op, prefix, lo, float)?;
+                let hi = self.wave_reduce(op, prefix, hi, float)?;
+                self.s.m.select(c, upper, hi, lo)
+            }
+            None => self.wave_reduce(op, prefix, arg, float)?,
+        };
         let ty = if float { f32t } else { i32t };
         let sfx = if float { "f32" } else { "i32" };
-        let r = match (op, prefix) {
-            (Op::AddU | Op::AddF, Some(inclusive)) => {
-                let (k0, k1) = (self.s.m.i8(0), self.s.m.i8(1));
-                let r = self.s.op(
-                    c,
-                    &format!("wavePrefixOp.{sfx}"),
-                    Attr::NoUnwind,
-                    ty,
-                    121,
-                    &[arg, k0, k1],
-                );
-                if inclusive {
-                    self.s.m.bin(c, Bin::Add, r, arg)
-                } else {
-                    r
-                }
-            }
-            (_, Some(_)) => return Err("a wave prefix of an operation other than a sum"),
-            (Op::Or | Op::And | Op::Xor, None) => {
-                let k = self.s.m.i8(match op {
-                    Op::And => 0,
-                    Op::Or => 1,
-                    _ => 2,
-                });
-                self.s
-                    .op(c, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[arg, k])
-            }
-            (_, None) => {
-                let (code, unsigned) = match op {
-                    Op::AddU => (0, 1),
-                    Op::AddF => (0, 0),
-                    Op::MinU => (2, 1),
-                    Op::MaxU => (3, 1),
-                    Op::MinI | Op::MinF => (2, 0),
-                    _ => (3, 0),
-                };
-                let (k, u) = (self.s.m.i8(code), self.s.m.i8(unsigned));
-                self.s.op(
-                    c,
-                    &format!("waveActiveOp.{sfx}"),
-                    Attr::NoUnwind,
-                    ty,
-                    119,
-                    &[arg, k, u],
-                )
-            }
-        };
         // two host waves of 32 hold the console's 64 lanes: their results combine
         let r = if self.local || self.exchange.as_ref().is_some_and(|e| e.1) {
             // this host wave's own result (and prefix): each wave on its own, or a group of
@@ -5524,7 +5506,45 @@ impl<'a> Lower<'a> {
             self.ballots.insert(lo, xy);
             xy
         };
-        Ok(if high { y } else { x })
+        Ok(match self.host_half() {
+            // A wave32 mask: this lane's half's dword.
+            Some(upper) if !high => self.s.m.select(self.cur, upper, y, x),
+            _ if high => y,
+            _ => x,
+        })
+    }
+
+    /// For a wave32 program with host lanes (pixel and vertex), whether
+    /// this lane is in the upper half of a 64-lane host wave: such a host
+    /// runs two console waves' worth of lanes in one, so a 32-bit lane mask
+    /// is the ballot's dword of the lane's half, and lane numbers from masks
+    /// (`s_ff1`, `v_mbcnt`) count within the half (Marvisak/VIctory#3556).
+    fn host_half(&mut self) -> Option<V> {
+        if self.mask_data != MaskData::Host || self.x.native.wave64 {
+            return None;
+        }
+        self.s.flags |= flags::WAVE_OPS;
+        let lane = self.s.op(
+            self.cur,
+            "waveGetLaneIndex",
+            Attr::ReadOnly,
+            self.s.t.i32,
+            111,
+            &[],
+        );
+        let k32 = self.s.m.i32(32);
+        Some(self.s.m.cmp(self.cur, pred::IUGE, lane, k32))
+    }
+
+    /// The host lane of `lane` counted within this lane's half (see
+    /// [`Lower::host_half`]): `lane` itself where masks are not split.
+    fn host_lane(&mut self, lane: V) -> V {
+        let Some(upper) = self.host_half() else {
+            return lane;
+        };
+        let (k32, z) = (self.s.m.i32(32), self.s.m.i32(0));
+        let base = self.s.m.select(self.cur, upper, k32, z);
+        self.s.m.bin(self.cur, Bin::Add, lane, base)
     }
 
     // ---- operands ----
@@ -7065,6 +7085,25 @@ impl<'a> Lower<'a> {
         quad && self.s.pixel
     }
 
+    /// Read a pixel quad lane, returning zero if that lane did not run this block.
+    /// The second read of `x` XORed with a fixed marker tests whether the
+    /// neighbour held a value from this branch.
+    fn quad_read_guarded(&mut self, x: V, lanes: [u8; 4]) -> V {
+        let r = self.quad_read(x, lanes);
+        if !self.s.pixel || !quad_guard_on() || lanes == [0, 1, 2, 3] {
+            return r;
+        }
+        let c = self.cur;
+        let magic = self.s.m.i32(0x5AC3_1F27);
+        let marked = self.s.m.bin(c, Bin::Xor, x, magic);
+        let other = self.quad_read(marked, lanes);
+        let c = self.cur;
+        let expect = self.s.m.bin(c, Bin::Xor, r, magic);
+        let ran = self.s.m.cmp(c, pred::EQ, other, expect);
+        let zero = self.s.m.i32(0);
+        self.s.m.select(c, ran, r, zero)
+    }
+
     /// `x` of the lane of this lane's quad that `lanes` names for each of
     /// the quad's four, by the host's quad operations. Only used in pixel
     /// shaders (no `partial_active`).
@@ -7148,13 +7187,93 @@ impl<'a> Lower<'a> {
             .op(self.cur, "isHelperLane.i1", Attr::ReadOnly, i1t, 221, &[])
     }
 
+    /// The DXIL wave operation for a whole-wave section's `op` over the
+    /// host's active lanes' `arg` (Marvisak/VIctory#3556, 4f4e98d9).
+    fn wave_reduce(
+        &mut self,
+        op: super::wave::Op,
+        prefix: Option<bool>,
+        arg: V,
+        float: bool,
+    ) -> Result<V, Why> {
+        let c = self.cur;
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let ty = if float { f32t } else { i32t };
+        let sfx = if float { "f32" } else { "i32" };
+        use super::wave::Op;
+        Ok(match (op, prefix) {
+            (Op::AddU | Op::AddF, Some(inclusive)) => {
+                let (k0, k1) = (self.s.m.i8(0), self.s.m.i8(1));
+                let r = self.s.op(
+                    c,
+                    &format!("wavePrefixOp.{sfx}"),
+                    Attr::NoUnwind,
+                    ty,
+                    121,
+                    &[arg, k0, k1],
+                );
+                if inclusive {
+                    self.s.m.bin(c, Bin::Add, r, arg)
+                } else {
+                    r
+                }
+            }
+            (_, Some(_)) => return Err("a wave prefix of an operation other than a sum"),
+            (Op::Or | Op::And | Op::Xor, None) => {
+                let k = self.s.m.i8(match op {
+                    Op::And => 0,
+                    Op::Or => 1,
+                    _ => 2,
+                });
+                self.s
+                    .op(c, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[arg, k])
+            }
+            (_, None) => {
+                let (code, unsigned) = match op {
+                    Op::AddU => (0, 1),
+                    Op::AddF => (0, 0),
+                    Op::MinU => (2, 1),
+                    Op::MaxU => (3, 1),
+                    Op::MinI | Op::MinF => (2, 0),
+                    _ => (3, 0),
+                };
+                let (k, u) = (self.s.m.i8(code), self.s.m.i8(unsigned));
+                self.s.op(
+                    c,
+                    &format!("waveActiveOp.{sfx}"),
+                    Attr::NoUnwind,
+                    ty,
+                    119,
+                    &[arg, k, u],
+                )
+            }
+        })
+    }
+
     fn first_live_lane(&mut self, x: V, guard: Option<V>) -> (V, V) {
         let c = self.cur;
         let i32t = self.s.t.i32;
         self.s.flags |= flags::WAVE_OPS;
-        let first = self
-            .s
-            .op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
+        let half_upper = self.host_half();
+        let first = if let Some(upper) = half_upper {
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let on = self.s.m.bool(true);
+            let ballot = self
+                .s
+                .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+            let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+            let half = self.s.m.select(c, upper, hi, lo);
+            let low = self
+                .s
+                .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[half]);
+            let (k32, z) = (self.s.m.i32(32), self.s.m.i32(0));
+            let base = self.s.m.select(c, upper, k32, z);
+            let lane = self.s.m.bin(c, Bin::Add, low, base);
+            self.read_lane(x, lane)
+        } else {
+            self.s
+                .op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x])
+        };
         let Some(g) = self.active_guard(guard) else {
             return (first, self.s.m.bool(true));
         };
@@ -7164,18 +7283,28 @@ impl<'a> Lower<'a> {
             .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[g]);
         let (lo, hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
         let (z, k32) = (self.s.m.i32(0), self.s.m.i32(32));
-        // FirstbitLo (dx.op 32): the lowest set bit
-        let flo = self
-            .s
-            .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[lo]);
-        let fhi = self
-            .s
-            .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
-        let fhi = self.s.m.bin(c, Bin::Add, fhi, k32);
-        let in_lo = self.s.m.cmp(c, pred::NE, lo, z);
-        let in_hi = self.s.m.cmp(c, pred::NE, hi, z);
-        let any = self.s.m.bin(c, Bin::Or, in_lo, in_hi);
-        let lane = self.s.m.select(c, in_lo, flo, fhi);
+        let (any, lane) = if let Some(upper) = half_upper {
+            let half = self.s.m.select(c, upper, hi, lo);
+            let any = self.s.m.cmp(c, pred::NE, half, z);
+            let low = self
+                .s
+                .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[half]);
+            let base = self.s.m.select(c, upper, k32, z);
+            (any, self.s.m.bin(c, Bin::Add, low, base))
+        } else {
+            // FirstbitLo (dx.op 32): the lowest set bit
+            let flo = self
+                .s
+                .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[lo]);
+            let fhi = self
+                .s
+                .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
+            let fhi = self.s.m.bin(c, Bin::Add, fhi, k32);
+            let in_lo = self.s.m.cmp(c, pred::NE, lo, z);
+            let in_hi = self.s.m.cmp(c, pred::NE, hi, z);
+            let any = self.s.m.bin(c, Bin::Or, in_lo, in_hi);
+            (any, self.s.m.select(c, in_lo, flo, fhi))
+        };
         // no lane in EXEC: read this lane (one that is here); the read is not used
         let me = self
             .s
@@ -7289,7 +7418,11 @@ impl<'a> Lower<'a> {
                     [0, 1, 2, 3]
                         .map(|i| ((i & offset | offset >> 5 & 3) ^ offset >> 10 & 3) as u8 & 3)
                 };
-                self.quad_read(x, lanes)
+                if quad_guard_swizzle_on() {
+                    self.quad_read_guarded(x, lanes)
+                } else {
+                    self.quad_read(x, lanes)
+                }
             } else {
                 let x = match self.active_guard(guard) {
                     Some(g) => {
@@ -9786,8 +9919,14 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let off = self.s.m.i32(4 * first);
-            let a = self.s.m.bin(c, Bin::Add, addr, off);
-            let a = self.at(h, a, 4 * n);
+            let start = self.s.m.bin(c, Bin::Add, addr, off);
+            // The console checks each dword against the record's size: a
+            // load that runs past its end still reads the dwords before
+            // the end (a whole-load clamp read them all as 0 and tore the
+            // faces, lobomfz/VIctory-xmem#18). The first dword places the
+            // load; the later ones read 0 when out of the record.
+            let a = self.at(h, start, 4);
+            let len = self.based.get(&h).and_then(|&(_, len)| len);
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,
@@ -9799,7 +9938,15 @@ impl<'a> Lower<'a> {
             );
             for k in 0..n {
                 let x = self.s.m.extract(c, r, k);
-                out.push(self.as_int(x));
+                let mut x = self.as_int(x);
+                if let (Some(len), true) = (len, k > 0) {
+                    let reach = self.s.m.i32(4 * k + 3);
+                    let end = self.s.m.bin(c, Bin::Add, start, reach);
+                    let inside = self.s.m.cmp(c, pred::IULT, end, len);
+                    let zero = self.s.m.i32(0);
+                    x = self.s.m.select(c, inside, x, zero);
+                }
+                out.push(x);
             }
         }
         out
@@ -12792,7 +12939,7 @@ impl<'a> Lower<'a> {
         } else if let Dpp::Row { ctrl, .. } = dpp
             && self.helpers_read(quad)
         {
-            self.quad_read(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
+            self.quad_read_guarded(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
         } else {
             self.read_lane(x, safe_src)
         };
@@ -13793,11 +13940,13 @@ impl<'a> Lower<'a> {
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
                 // A computed lane in a pixel or vertex program is a host lane
                 // (from a mask or `v_mbcnt`); a constant one is the console's.
-                if self.mask_data == MaskData::Host && !matches!(lane, V::Const(_)) {
+                let lane = if self.mask_data == MaskData::Host && !matches!(lane, V::Const(_)) {
                     self.s.flags |= flags::WAVE_OPS;
+                    self.host_lane(lane)
                 } else {
                     self.cross_lane(false)?;
-                }
+                    lane
+                };
                 if let Some(slot) = self.exchange.as_ref().map(|e| e.0) {
                     if self.local && self.local_any {
                         // this host wave's lane of that number (lanes 32..63 are 0..31 here)
@@ -15356,7 +15505,11 @@ impl<'a> Lower<'a> {
                 } else if self.s.mesh.is_none() {
                     self.cross_lane(false)?;
                 }
-                let lane = self.console_lane();
+                let mut lane = self.console_lane();
+                if self.host_half().is_some() {
+                    let k31 = k(self, 31);
+                    lane = self.s.m.bin(c, Bin::And, lane, k31);
+                }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {

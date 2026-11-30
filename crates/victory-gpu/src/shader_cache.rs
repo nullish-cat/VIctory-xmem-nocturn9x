@@ -104,6 +104,7 @@ fn build() -> [u8; 32] {
             "VICTORY_FRONT_FACE_FLOAT",
             "VICTORY_VIEW_IDENTITY",
             "VICTORY_REC_BOUNDS",
+            "VICTORY_QUAD_GUARD",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
