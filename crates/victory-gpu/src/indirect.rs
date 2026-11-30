@@ -151,7 +151,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        bool one = ONE_DIM && g.x > 0;
+        g = uint3(min(g.x, 65535u), one ? 1u : min(g.y, 1u), one ? 1u : min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -315,15 +316,23 @@ pub(crate) fn amd(device: &ID3D12Device) -> bool {
 /// records a frame are refused.
 const REST: u32 = 1;
 
+/// `VICTORY_MESH_ONE_DIM=0`: restore the old rule that multiplied indirect
+/// mesh records with zero y/z counts (terrain tessellation writes `(n, 0, 0)`)
+/// out to empty draws, leaving black holes in the ground (eikkapine/victory-amd 803a301c).
+fn one_dim() -> u32 {
+    u32::from(std::env::var_os("VICTORY_MESH_ONE_DIM").is_none_or(|v| v != "0"))
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let parallel = true;
     let source = &format!(
-        "#define WIDEST {}u\n#define REST {}\n#define PREFIX {}\n{source}",
+        "#define WIDEST {}u\n#define REST {}\n#define PREFIX {}\n#define ONE_DIM {}\n{source}",
         widest(amd(device)),
         REST,
-        u8::from(parallel)
+        u8::from(parallel),
+        one_dim()
     );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;

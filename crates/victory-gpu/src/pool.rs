@@ -54,7 +54,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         let_go(block);
     }
     let dropped_stg = if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = limit;
+        let staging_limit = limit.min(STAGING_KEPT);
         pool.reclaim(tick, staging_limit, true)
     } else {
         Vec::new()

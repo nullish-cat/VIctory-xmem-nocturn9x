@@ -1636,6 +1636,19 @@ pub(crate) fn is_staged(resource: This) -> bool {
         .is_some_and(|map| map.contains_key(&(resource as usize)))
 }
 
+/// Whether `resource` has a staging buffer that holds its host copy's levels
+/// from `first` on and matches its current host copy serial (MTrv0/VIctory-AMD-UM
+/// 0074263a: avoids leaving newly grown higher mip levels unfilled).
+pub(crate) fn staged_covers(resource: This, first: u32) -> bool {
+    let Some(copy) = crate::resource::host_copy(resource) else {
+        return false;
+    };
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()
+        .and_then(|map| map.get(&(resource as usize)))
+        .is_some_and(|s| s.first <= first.max(copy.base) && s.serial == copy.serial)
+}
+
 /// The bytes of a title texture's memory, and whether all of it is mapped,
 /// if the texture has been staged for upload.
 /// (Whether it is mapped is asked only if `ask`; else it counts as mapped.)

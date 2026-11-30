@@ -3000,10 +3000,12 @@ impl State {
                 }
                 continue;
             }
-            if shown
-                && !crate::texture::is_staged(resource)
-                && crate::texture::unchanged(resource, first)
-            {
+            let staged_ok = if tabled_levels() {
+                crate::texture::staged_covers(resource, first)
+            } else {
+                crate::texture::is_staged(resource)
+            };
+            if shown && !staged_ok && crate::texture::unchanged(resource, first) {
                 n[2] += 1;
                 continue;
             }
@@ -3674,15 +3676,19 @@ impl State {
                 host.texture_slot_done(index, write, None);
                 continue;
             }
-            // A texture that has a staging buffer now is one draws read
-            // through a table: they upload it, and check it at every
-            // submission that samples it.
-            let tabled = crate::texture::is_staged(resource);
-            // The host copy holds these very bytes: nothing to upload.
             let first = match (&placed, &view) {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
+            // Only treat a staged texture as already handled by table draws if
+            // its staging buffer covers `first` and matches the current host copy
+            // (MTrv0/VIctory-AMD-UM 0074263a). `VICTORY_TABLED_LEVELS=0`: old rule.
+            let tabled = if tabled_levels() {
+                crate::texture::staged_covers(resource, first)
+            } else {
+                crate::texture::is_staged(resource)
+            };
+            // The host copy holds these very bytes: nothing to upload.
             let (same, print) = if tabled {
                 (false, None)
             } else {
@@ -6018,6 +6024,13 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
     }
+}
+
+/// `VICTORY_TABLED_LEVELS=0`: restore the old rule that counted any staged
+/// texture as uploaded regardless of mip level or copy serial.
+fn tabled_levels() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLED_LEVELS").is_none_or(|v| v != "0"))
 }
 
 #[cfg(test)]
