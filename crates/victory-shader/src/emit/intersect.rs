@@ -527,11 +527,11 @@ impl<'a> Lower<'a> {
     }
 
     /// The node test by the card's own instruction, over title memory where
-    /// the card holds it ([`super::shader::USER_MEMORY_CARD`]): the node
-    /// counted from the first one the card holds, in a descriptor that spans
-    /// what it holds and no more. A node outside that, or past what the
-    /// title's descriptor spans (`last`), is given a pointer of kind 7, which
-    /// returns no child.
+    /// the card holds it ([`super::shader::USER_MEMORY_CARD`]): reconstructs
+    /// the canonical 64-bit GPU VA for the node and passes a zero-based full-range
+    /// BVH descriptor (matching RADV). A node outside what the card holds, or
+    /// past what the title's descriptor spans (`last`), is given a pointer of
+    /// kind 7, which returns no child.
     fn bvh_hardware(&mut self, number: V, last: V, kind: V, sort: bool, ray: &Ray) -> [V; 4] {
         use crate::emit::USER_MEMORY_CARD;
         let card: [V; 4] =
@@ -545,21 +545,35 @@ impl<'a> Lower<'a> {
         let spanned = self.s.m.cmp(c, pred::IULE, number, last);
         let there = self.s.m.bin(c, Bin::And, on_card, spanned);
         let k3 = self.s.m.int_const(i64t, 3);
-        let pointer = self.s.m.bin(c, Bin::Shl, from, k3);
+        let k6 = self.s.m.int_const(i64t, 6);
+        let k8 = self.s.m.int_const(i64t, 8);
+        let k16 = self.s.m.int_const(i64t, 16);
+        let k40 = self.s.m.int_const(i64t, 40);
+        let c0 = self.s.m.cast(c, Cast::ZExt, card[0], i64t);
+        let c1 = self.s.m.cast(c, Cast::ZExt, card[1], i64t);
+        let base_lo = self.s.m.bin(c, Bin::Shl, c0, k8);
+        let base_hi = self.s.m.bin(c, Bin::Shl, c1, k40);
+        let base48 = self.s.m.bin(c, Bin::Or, base_lo, base_hi);
+        let base_shl = self.s.m.bin(c, Bin::Shl, base48, k16);
+        let base_va = self.s.m.bin(c, Bin::AShr, base_shl, k16);
+        let node_off = self.s.m.bin(c, Bin::Shl, from, k6);
+        let node_va = self.s.m.bin(c, Bin::Add, base_va, node_off);
+        let node_id = self.s.m.bin(c, Bin::LShr, node_va, k3);
+        let addr_mask = self.s.m.int_const(i64t, ((1i64 << 42) - 1) << 3);
+        let node_id = self.s.m.bin(c, Bin::And, node_id, addr_mask);
         let kind = self.s.m.cast(c, Cast::ZExt, kind, i64t);
-        let pointer = self.s.m.bin(c, Bin::Or, pointer, kind);
+        let pointer = self.s.m.bin(c, Bin::Or, node_id, kind);
         let nowhere = self.s.m.int_const(i64t, -1);
         let pointer = self.s.m.select(c, there, pointer, nowhere);
         let (low, high) = self.split64(pointer);
-        let flags = self.s.m.i32(if sort { bvh::BOX_SORT } else { 0 });
-        let word1 = self.s.m.bin(c, Bin::Or, card[1], flags);
+        let zero = self.s.m.i32(0);
+        let word1 = self.s.m.i32(if sort { bvh::BOX_SORT } else { 0 });
+        let word2 = self.s.m.i32(0xffff_ffff);
         let word3 = self
             .s
             .m
-            .i32(bvh::DESCRIPTOR_TYPE << 28 | bvh::RETURN_BARYCENTRICS);
-        let one = self.s.m.i32(1);
-        let word2 = self.s.m.bin(c, Bin::Sub, card[3], one);
-        let mut args = vec![card[0], word1, word2, word3, low, high, ray.extent];
+            .i32(0x3ff | (bvh::DESCRIPTOR_TYPE << 28) | bvh::RETURN_BARYCENTRICS);
+        let mut args = vec![zero, word1, word2, word3, low, high, ray.extent];
         args.extend(ray.origin.iter().chain(&ray.direction).chain(&ray.inverse));
         let found = self.s.op(
             c,
