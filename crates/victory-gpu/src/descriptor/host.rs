@@ -1581,6 +1581,13 @@ pub(crate) fn near_heaps(va: u64) -> String {
 /// the last slot is the null slot every view index at or past it reads.
 const VIEWS: u32 = 1 << 21;
 
+/// The smaller heap a host that cannot hold [`VIEWS`] takes instead: the
+/// title's own heap (its highest seen slot is about 720,000) plus the
+/// dynamic slots, and the null slot at the end. Ported from the
+/// delacor/VIctory fork's `PORTABLE_VIEWS` fallback, which runs the same
+/// title on a Navi 14 with a 256 MiB BAR that refuses a 2^21-view heap.
+const PORTABLE_VIEWS: u32 = 1_000_000;
+
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -1611,12 +1618,20 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let views = VIEWS;
-        if !fits(views) {
+        // A host that cannot hold VIEWS (its descriptor allocation fails) may
+        // still hold PORTABLE_VIEWS: on such a host the title's heap fills
+        // most of the slots, and a view index past the null slot reads the
+        // null slot (never an address past the heap). Checked from the first
+        // shader on, before the title makes its heap.
+        let views = if fits(VIEWS) {
+            VIEWS
+        } else if fits(PORTABLE_VIEWS) {
+            PORTABLE_VIEWS
+        } else {
             crate::host::fail(format_args!(
-                "the host makes no view heap of {views} views: the title's view records are read through one"
-            ));
-        }
+                "the host makes no view heap of {PORTABLE_VIEWS} views: the title's view records are read through one"
+            ))
+        };
         tracing::info!(
             views,
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
