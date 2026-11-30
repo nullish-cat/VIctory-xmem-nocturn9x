@@ -4136,8 +4136,64 @@ impl State {
         }
         if role == Role::Miss {
             self.reflection_miss = None;
+            let mut recorded = false;
+            if crate::ambient::sky_asked() {
+                let map = self.table_view(t, ResourceType::Srv, crate::ambient::MISS_SKY);
+                let unexpose = (|| {
+                    let (slot, offset) = crate::ambient::MISS_UNEXPOSE;
+                    let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot))
+                    else {
+                        return None;
+                    };
+                    let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+                    let (address, len) = crate::descriptor::host::buffer_range(&view)?;
+                    if len < 4 {
+                        return None;
+                    }
+                    let mut bytes = [0u8; 4];
+                    crate::host::read_into(address as *const u8, &mut bytes)
+                        .then(|| f32::from_le_bytes(bytes))
+                })();
+                let of = (|| {
+                    let (slot, offset) = crate::ambient::MISS_SKY;
+                    let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot))
+                    else {
+                        return None;
+                    };
+                    let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+                    let placed = crate::descriptor::host::placed_texture(&view);
+                    let resolved = placed.as_deref().unwrap_or(&view);
+                    match resolved {
+                        View::Shader(_, d) => Some(d.map_or(0, |d| d[1])),
+                        _ => None,
+                    }
+                })();
+                once!(
+                    map = ?map.as_ref().map(|(d, _)| (d.Dimension.0, d.Format.0, d.Width, d.Height, d.DepthOrArraySize)),
+                    ?of,
+                    ?unexpose,
+                    "the sky's light: what the miss program's tables hold"
+                );
+                if let (Some((map, view)), Some(unexpose), Some(of)) = (map, unexpose, of)
+                    && map.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && matches!(map.Format.0, 9 | 10)
+                    && map.Width <= 64
+                    && map.Height <= 64
+                {
+                    let kind = match of {
+                        4 => Some(0),
+                        5 => Some(1),
+                        9 | 10 => Some(2),
+                        0 => Some(usize::from(map.DepthOrArraySize > 1)),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        recorded = crate::ambient::sky(list, view, unexpose, kind);
+                    }
+                }
+            }
             if crate::ambient::specular().is_none() {
-                return false;
+                return recorded;
             }
             let layer = t
                 .used
@@ -4155,7 +4211,7 @@ impl State {
                     once!(program = %p.name, "no verified opaque reflection target at the miss");
                 }
             }
-            return false;
+            return recorded;
         }
         if role == Role::ReflectedIn {
             let found = crate::ambient::REFLECTIONS_IN.iter().find_map(|&slot| {
@@ -4344,8 +4400,11 @@ impl State {
         let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
             return None;
         };
-        let resource = match crate::descriptor::view(table + u64::from(offset) * 4)? {
-            View::Shader(r, _) | View::Unordered(r, ..) => r,
+        let raw = crate::descriptor::view(table + u64::from(offset) * 4)?;
+        let placed = crate::descriptor::host::placed_texture(&raw);
+        let resolved = placed.as_deref().unwrap_or(&raw);
+        let resource = match resolved {
+            View::Shader(r, _) | View::Unordered(r, ..) => *r,
             _ => return None,
         };
         let index = self.entry_index(true, slot, offset)?;

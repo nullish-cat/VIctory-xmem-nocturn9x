@@ -14,6 +14,7 @@ pub mod audio;
 pub mod d3d12x;
 pub(crate) mod display;
 pub(crate) mod dsp;
+pub(crate) mod dsp_convolve;
 #[cfg(windows)]
 pub(crate) mod dstorage;
 #[cfg(windows)]

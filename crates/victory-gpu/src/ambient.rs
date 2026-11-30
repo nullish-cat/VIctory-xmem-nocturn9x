@@ -131,6 +131,11 @@ pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
 pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
+/// Where the miss program reads the title's small map of its sky (32x32
+/// RGBA16F, absolute units) and the 16 bytes whose first float takes the
+/// light's units to those (used by `VICTORY_AMBIENT=sky:<share>`).
+pub(crate) const MISS_SKY: (u8, u32) = (0, 536);
+pub(crate) const MISS_UNEXPOSE: (u8, u32) = (0, 176);
 pub(crate) const HIT_LIGHT: (u8, u32) = (1, 128);
 pub(crate) const HIT_DEPTH: (u8, u32) = (0, 448);
 pub(crate) const REFLECTIONS: (u8, u32) = (1, 40);
@@ -144,6 +149,7 @@ enum Set {
     Off,
     Estimate(f32),
     Constant(f32),
+    Sky(f32),
 }
 
 fn parse(set: &str) -> Set {
@@ -154,10 +160,19 @@ fn parse(set: &str) -> Set {
             .ok()
             .filter(|v| v.is_finite() && *v > 0.0)
     };
+    if let Some(share) = set.strip_prefix("sky:") {
+        return number(share).map_or(Set::Off, Set::Sky);
+    }
     match set.strip_prefix("constant:") {
         Some(level) => number(level).map_or(Set::Off, Set::Constant),
         None => number(set).map_or(Set::Off, Set::Estimate),
     }
+}
+
+/// Whether the diffuse stand-in takes its level from the title's own sky map
+/// (`VICTORY_AMBIENT=sky:<share>`), independent of camera angle.
+pub(crate) fn sky_asked() -> bool {
+    matches!(set(), Set::Sky(_))
 }
 
 fn set() -> Set {
@@ -409,11 +424,30 @@ fn shade() -> [f32; 2] {
     })
 }
 
+/// `VICTORY_AMBIENT_FLOOR=<level>` (unset or `0`: none): with `sky:`, the
+/// minimum diffuse ambient level in the title's light units so night scenes
+/// and unlit interiors do not crush to pure black.
+fn floor() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        parse_floor(&std::env::var("VICTORY_AMBIENT_FLOOR").unwrap_or_default())
+    })
+}
+
+fn parse_floor(set: &str) -> f32 {
+    set.trim()
+        .parse()
+        .ok()
+        .filter(|v: &f32| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
+}
+
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(SRV(t1, flags=DESCRIPTORS_VOLATILE)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
+#define SKY_AT (2 * CELLS + 1)
 #define PX 160
 #define PY 90
 cbuffer Set : register(b0) {
@@ -474,6 +508,56 @@ void mean() {
     // 0.001; 0: nothing kept yet).
     float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : follow) : now, age);
+}
+#endif
+
+#ifdef SKYLIGHT
+#if defined(SKY_CUBE)
+TextureCube<float4> sky_map : register(t1);
+SamplerState smooth : register(s0);
+#elif defined(SKY_ARRAY)
+Texture2DArray<float4> sky_map : register(t1);
+#else
+Texture2D<float4> sky_map : register(t1);
+#endif
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void sky_light() {
+    float3 sum = 0;
+    float n = 0;
+#if defined(SKY_CUBE)
+    for (int z = -1; z <= 1; z++) for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        if (x == 0 && y == 0 && z == 0) continue;
+        float3 c = sky_map.SampleLevel(smooth, normalize(float3(x, y, z)), 2.0).rgb;
+        if (any(isnan(c)) || any(isinf(c))) continue;
+        sum += max(c, 0.0);
+        n += 1.0;
+    }
+#else
+    uint w, h;
+#if defined(SKY_ARRAY)
+    uint layers;
+    sky_map.GetDimensions(w, h, layers);
+#else
+    sky_map.GetDimensions(w, h);
+#endif
+    w = min(w, 64u);
+    h = min(h, 64u);
+    for (uint y = 0; y < h; y++) for (uint x = 0; x < w; x++) {
+#if defined(SKY_ARRAY)
+        float3 c = sky_map.Load(int4(x, y, 0, 0)).rgb;
+#else
+        float3 c = sky_map.Load(int3(x, y, 0)).rgb;
+#endif
+        if (any(isnan(c)) || any(isinf(c))) continue;
+        sum += max(c, 0.0);
+        n += 1.0;
+    }
+#endif
+    if (n < 1.0 || !(air > 0.0)) return;
+    float3 now = sum / n / air;
+    float4 was = cells[SKY_AT];
+    cells[SKY_AT] = float4(was.a > 0.0 ? lerp(was.rgb, now, 0.1) : now, 1.0);
 }
 #endif
 
@@ -576,7 +660,18 @@ void hold(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     light.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
-    float cap = max(air * dot(cells[CELLS].rgb, LUMA), 1e-6);
+    float3 around = cells[CELLS].rgb;
+    if (constant < 0.0) {
+        float4 s = cells[SKY_AT];
+        float3 sky = s.a > 0.0 ? s.rgb : float3(17.0, 17.0, 17.0);
+        sky = (any(isnan(sky)) || any(isinf(sky))) ? 0.0 : max(sky, 0.0);
+        float3 toned = lerp(sky, float3(1.0, 0.98, 0.94) * dot(sky, LUMA), 0.65);
+        float lum = dot(toned, LUMA);
+        float3 least_col = lum > 1e-6 ? toned / lum : float3(0.85, 0.9, 1.15);
+        float3 own = max(toned * -constant, least_col * level);
+        if (dot(own, LUMA) > dot(around, LUMA)) around = own;
+    }
+    float cap = max(air * dot(around, LUMA), 1e-6);
     float3 c = unpack(light[at.xy]);
     c = (any(isnan(c)) || any(isinf(c))) ? 0.0 : max(c, 0.0);
     if (is_garbage_probe(c)) c = 0.0;
@@ -596,7 +691,18 @@ void hold_f(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     reflected_f.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
-    float cap = max(air * dot(cells[CELLS].rgb, LUMA), 1e-6);
+    float3 around = cells[CELLS].rgb;
+    if (constant < 0.0) {
+        float4 s = cells[SKY_AT];
+        float3 sky = s.a > 0.0 ? s.rgb : float3(17.0, 17.0, 17.0);
+        sky = (any(isnan(sky)) || any(isinf(sky))) ? 0.0 : max(sky, 0.0);
+        float3 toned = lerp(sky, float3(1.0, 0.98, 0.94) * dot(sky, LUMA), 0.65);
+        float lum = dot(toned, LUMA);
+        float3 least_col = lum > 1e-6 ? toned / lum : float3(0.85, 0.9, 1.15);
+        float3 own = max(toned * -constant, least_col * level);
+        if (dot(own, LUMA) > dot(around, LUMA)) around = own;
+    }
+    float cap = max(air * dot(around, LUMA), 1e-6);
     float3 c = reflected_f[at.xy];
     c = (any(isnan(c)) || any(isinf(c))) ? 0.0 : max(c, 0.0);
     if (is_garbage_probe(c)) c = 0.0;
@@ -699,6 +805,16 @@ void raise(uint3 at : SV_DispatchThreadID) {
         light[p] = pack(found);
         return;
     }
+    if (constant < 0.0) {
+        float4 s = cells[SKY_AT];
+        float3 sky = s.a > 0.0 ? s.rgb : float3(17.0, 17.0, 17.0);
+        sky = (any(isnan(sky)) || any(isinf(sky))) ? 0.0 : max(sky, 0.0);
+        float3 toned = lerp(sky, float3(1.0, 0.98, 0.94) * dot(sky, LUMA), 0.65);
+        float lum = dot(toned, LUMA);
+        float3 least_col = lum > 1e-6 ? toned / lum : float3(0.85, 0.9, 1.15);
+        light[p] = pack(max(toned * -constant, least_col * level) * open);
+        return;
+    }
     // Between the four points around, those at its own depth first; which
     // four is dithered a little.
     float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
@@ -749,7 +865,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 2) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 /// Where the slow mean is among the cells (float4s).
 pub(crate) const CELLS_AT: u32 = CELLS as u32;
@@ -765,6 +881,8 @@ struct Pass {
     hold: ID3D12PipelineState,
     hold_f: ID3D12PipelineState,
     reflection: Option<ID3D12PipelineState>,
+    /// For a 2D texture, 2D array, and cube sky map (`VICTORY_AMBIENT=sky:`).
+    sky: [Option<ID3D12PipelineState>; 3],
     cells: ID3D12Resource,
     points: ID3D12Resource,
     stats: ID3D12Resource,
@@ -820,6 +938,22 @@ fn make(
             .inspect_err(|e| tracing::warn!(error = %e, "no ambient reflection pass"))
             .ok()
     });
+    let sky = [
+        "SKYLIGHT",
+        "SKYLIGHT\n#define SKY_ARRAY",
+        "SKYLIGHT\n#define SKY_CUBE",
+    ]
+    .map(|part| {
+        pipeline(part, s!("sky_light"))
+            .inspect_err(|e| {
+                tracing::warn!(
+                    error = %e,
+                    part,
+                    "the sky's light is not read: sky: gives its noon level"
+                )
+            })
+            .ok()
+    });
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -832,6 +966,7 @@ fn make(
         hold,
         hold_f,
         reflection,
+        sky,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
         stats: made(256)?,
@@ -899,10 +1034,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Set::Off => return false,
             Set::Estimate(level) => (level, 0.0f32),
             Set::Constant(level) => (0.0, level),
+            Set::Sky(share) => (floor(), -share),
         }
     };
     if role != Role::Radiance
-        && (constant == 0.0 || role == Role::Miss)
+        && (constant == 0.0 || role == Role::Miss || role == Role::Air)
         && !KEPT.load(Ordering::Relaxed)
     {
         return false;
@@ -1011,7 +1147,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 1,
             ),
             Role::Resolve => {
-                if constant == 0.0 {
+                if constant <= 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
                 }
@@ -1027,6 +1163,50 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     true
 }
 
+/// Reads the title's 32x32 sky map for `VICTORY_AMBIENT=sky:<share>` while
+/// the miss program's tables are bound (`kind`: 0 = 2D, 1 = 2DArray, 2 = Cube).
+pub(crate) fn sky(
+    list: &HostList,
+    map: D3D12_GPU_DESCRIPTOR_HANDLE,
+    unexpose: f32,
+    kind: usize,
+) -> bool {
+    if !sky_asked() || !(unexpose.is_finite() && unexpose > 1e-3 && unexpose < 1e9) {
+        return false;
+    }
+    let Some(pass) = pass() else {
+        return false;
+    };
+    let Some(Some(pso)) = pass.sky.get(kind) else {
+        return false;
+    };
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            unexpose,
+            kind,
+            "the sky's light is read from the title's map of its sky (VICTORY_AMBIENT=sky:)"
+        )
+    });
+    list.keep(&pass.cells);
+    let mut words = [0u32; 17];
+    words[10] = unexpose.to_bits();
+    let l = &list.list;
+    // SAFETY: an open list with the heap of `map` bound; the miss shader has
+    // just read `map`, and `pass.cells` is kept alive by the list.
+    unsafe {
+        uav_barrier(l);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
+        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+        l.SetComputeRootDescriptorTable(6, map);
+        l.SetPipelineState(pso);
+        l.Dispatch(1, 1, 1);
+        uav_barrier(l);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1038,7 +1218,12 @@ mod tests {
         assert_eq!(parse("0"), Set::Off);
         assert_eq!(parse("0.8"), Set::Estimate(0.8));
         assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
+        assert_eq!(parse("sky:0.07"), Set::Sky(0.07));
+        assert_eq!(parse("sky:0"), Set::Off);
         assert_eq!(parse("constant:nan"), Set::Off);
+        assert_eq!(parse_floor("0.004"), 0.004);
+        assert_eq!(parse_floor(""), 0.0);
+        assert_eq!(parse_floor("-1"), 0.0);
     }
 
     #[test]
