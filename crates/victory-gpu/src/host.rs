@@ -6954,6 +6954,7 @@ struct Presenter {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    framegen: bool,
     copy: HostList,
     /// With presents sent ahead ([`Flight`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -7491,6 +7492,9 @@ impl Host {
                         p.composer = None;
                     }
                     (p.width, p.height, p.format) = (width, height, format);
+                    if p.framegen {
+                        crate::framegen::display(width, height, format.0);
+                    }
                     tracing::info!(
                         width,
                         height,
@@ -7722,7 +7726,13 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            if p.framegen {
+                crate::framegen::before_present();
+            }
             let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            if p.framegen {
+                crate::framegen::after_present(p.swap_chain.GetLastPresentCount().ok());
+            }
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());
@@ -7766,18 +7776,31 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let made = if crate::framegen::on() {
+                crate::framegen::swap_chain(hwnd, &desc, &factory, &self.queue)
+            } else {
+                None
+            };
+            let framegen = made.is_some();
+            let swap_chain = match made {
+                Some(chain) => chain,
+                None => factory
+                    .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?,
+            };
+            if framegen {
+                crate::framegen::display(width, height, format.0);
+            }
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(width, height, format = format.0, framegen, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
                 width,
                 height,
                 format,
+                framegen,
                 copy,
                 ahead: Vec::new(),
                 hwnd,

@@ -12120,6 +12120,12 @@ impl<'a> Lower<'a> {
         let Some(len) = len else {
             return at;
         };
+        static REC_BOUNDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*REC_BOUNDS.get_or_init(|| {
+            std::env::var_os("VICTORY_REC_BOUNDS").is_none_or(|v| v != "0")
+        }) {
+            return at;
+        }
         let reach = self.s.m.i32(bytes.max(1) - 1);
         let end = self.s.m.bin(c, Bin::Add, off, reach);
         let inside = self.s.m.cmp(c, pred::IULT, end, len);

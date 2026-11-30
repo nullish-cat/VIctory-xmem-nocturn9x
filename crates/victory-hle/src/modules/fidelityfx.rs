@@ -293,9 +293,20 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
     Ok((host, version))
 }
 
-fn is_fsr_4_1(name: &str) -> bool {
-    name.strip_prefix("4.1.")
+fn wanted_fsr_prefix() -> String {
+    std::env::var("VICTORY_FSR_VERSION")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "4.1".to_owned())
+}
+
+fn matches_wanted_fsr(name: &str) -> bool {
+    let prefix = wanted_fsr_prefix();
+    let prefix_dot = if prefix.ends_with('.') { prefix } else { format!("{prefix}.") };
+    name.strip_prefix(&prefix_dot)
         .is_some_and(|patch| patch.starts_with(|c: char| c.is_ascii_digit()))
+        || name == wanted_fsr_prefix()
 }
 
 /// The SDK supplies the version id to put in the context creation chain.
@@ -337,14 +348,15 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
             let name = unsafe { CStr::from_ptr(name) }
                 .to_string_lossy()
                 .into_owned();
-            if is_fsr_4_1(&name) {
+            if matches_wanted_fsr(&name) {
                 return Ok((id, name));
             }
             available.push(name);
         }
     }
     Err(format!(
-        "no FSR 4.1 provider for this adapter (available: {})",
+        "no FSR {} provider for this adapter (available: {})",
+        wanted_fsr_prefix(),
         available.join(", ")
     ))
 }
@@ -442,16 +454,20 @@ extern "C" fn ffxCreateContext(
         .then(|| unsafe { CStr::from_ptr(version.name) }.to_string_lossy());
     if query_code != OK
         || version.id != host.provider_id
-        || !name.as_deref().is_some_and(is_fsr_4_1)
+        || !name.as_deref().is_some_and(matches_wanted_fsr)
     {
         tracing::warn!(
             query_code,
             provider = name.as_deref().unwrap_or("?"),
-            "FidelityFX created a different provider than the requested 4.1"
+            wanted = %wanted_fsr_prefix(),
+            "FidelityFX created a different provider than requested"
         );
         // SAFETY: the PC provider just created the context with this allocator.
         unsafe { (host.destroy)(context, memory) };
         return NO_PROVIDER;
+    }
+    if victory_gpu::framegen::on() {
+        victory_gpu::framegen::upscale_context(upscale.flags, upscale.max_render);
     }
     // SAFETY: a successful SDK creation wrote an opaque context into this slot.
     tracing::info!(
@@ -699,6 +715,29 @@ fn record_dispatch(
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         victory_gpu::external::output_written(output);
+        if victory_gpu::framegen::on() {
+            let to_fg = |r: Resource| victory_gpu::framegen::Resource {
+                resource: r.resource,
+                description: r.description,
+                state: r.state,
+            };
+            victory_gpu::framegen::prepare(
+                list.commands().as_raw(),
+                to_fg(dispatch.resources[1]),
+                to_fg(dispatch.resources[2]),
+                dispatch.jitter,
+                dispatch.motion_scale,
+                dispatch.render_size,
+                f32::from_bits(dispatch.settings[2]),
+                (dispatch.settings[4] & 0xff) != 0,
+                [
+                    f32::from_bits(dispatch.settings[5]),
+                    f32::from_bits(dispatch.settings[6]),
+                    f32::from_bits(dispatch.settings[7]),
+                    f32::from_bits(dispatch.settings[8]),
+                ],
+            );
+        }
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,

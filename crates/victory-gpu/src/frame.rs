@@ -61,15 +61,15 @@ fn parse_ms(spec: &str) -> Option<Duration> {
     Some(Duration::from_nanos((ms * 1e6).round() as u64))
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 static WORLD: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub fn scripted_world() -> Option<std::time::Duration> {
     WORLD.get().map(std::time::Instant::elapsed)
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn scripted_present() {
     static RANGE: std::sync::LazyLock<Option<(u64, u64)>> = std::sync::LazyLock::new(|| {
         std::env::var_os("VICTORY_KEYS_WORLD")?;

@@ -69,7 +69,9 @@ pub fn run(
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     if execute {
-        victory_hle::known_pipelines::prepare_start()?;
+        if std::env::var_os("VICTORY_SKIP_WARM").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            victory_hle::known_pipelines::prepare_start()?;
+        }
     }
     let image = if let Some(preset) = fsr {
         anyhow::ensure!(
@@ -90,6 +92,13 @@ pub fn run(
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
+        if std::env::var_os("VICTORY_FSR_VERSION").is_some_and(|v| !v.is_empty())
+            && let Some(dir) = cfg.fidelityfx_dir.as_deref()
+        {
+            victory_hle::modules::fidelityfx::use_host_dir(dir)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("loading FidelityFX from {}", dir.display()))?;
+        }
         victory_loader::load(&prepared, &images)?
     };
     // The program is mapped from the copy `load` wrote: the file's bytes

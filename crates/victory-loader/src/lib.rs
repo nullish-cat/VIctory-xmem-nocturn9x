@@ -28,6 +28,7 @@ mod crash;
 pub mod descriptor_sites;
 pub mod frame_rate;
 pub mod keyboard_events;
+mod movies;
 pub mod prepare;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
