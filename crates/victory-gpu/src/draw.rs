@@ -1848,11 +1848,16 @@ impl State {
             // copied back into title memory afterwards.
             let writes = (t.stores) && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // Title memory by address: what the shader finds it by.
-            let memory = if t
+            let uses_memory = t
                 .host
                 .root_srvs
-                .contains(&victory_shader::emit::SLOT_MEMORY)
-            {
+                .contains(&victory_shader::emit::SLOT_MEMORY);
+            let uses_card = t
+                .host
+                .user_data
+                .iter()
+                .any(|u| u.root == RootType::Other(victory_shader::emit::USER_MEMORY_CARD));
+            let memory = if uses_memory || uses_card {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
                 let use_ = if crate::pipeline::is_builder(self.pipeline as This)
@@ -1867,13 +1872,25 @@ impl State {
                 let ready = self.memory_ready(list, t, compute, use_);
                 #[cfg(feature = "diagnostics")]
                 BURST_PARTS[1].fetch_add(readying.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                let Some(ready) = ready else {
-                    once!(
-                        "a shader that reads title memory by address without a view heap to hold its views: the draw is dropped"
-                    );
-                    return false;
-                };
-                Some(ready)
+                if uses_card {
+                    let barrier = D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        ..Default::default()
+                    };
+                    // SAFETY: an open list; global UAV barrier flushes BVH builder writes
+                    // before hardware image_bvh64_intersect_ray reads raw title addresses.
+                    unsafe { l.ResourceBarrier(&[barrier]) };
+                }
+                match ready {
+                    Some(ready) => Some(ready),
+                    None if uses_memory => {
+                        once!(
+                            "a shader that reads title memory by address without a view heap to hold its views: the draw is dropped"
+                        );
+                        return false;
+                    }
+                    None => None,
+                }
             } else {
                 None
             };
