@@ -14,8 +14,39 @@ const WARM: u8 = 2;
 const RESERVE: u64 = 768 << 20;
 const LOW: u64 = 384 << 20;
 const RUN: usize = 16;
-const WAVE: u64 = 5;
-const MOST: usize = 128;
+/// Default of [`wave`]: a pass every second tick (400 ms). Every fifth
+/// (one a second) left hot pages waiting up to a second for their move.
+const WAVE: u64 = 2;
+/// Default of [`most`]: 512 pages (32 MiB) a pass, some 80 MiB/s with
+/// [`WAVE`]. 128 pages a pass, one pass a second, moved 8 MiB/s against the
+/// 4 GB of the card the title may hold: minutes to follow a scene cut.
+const MOST: usize = 512;
+
+/// Ticks between passes that move pages: `VICTORY_PAGE_PASS_MS` (rounded to
+/// whole ticks, 200 ms to 5 s), else [`WAVE`].
+fn wave() -> u64 {
+    static ON: OnceLock<u64> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_PAGE_PASS_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(WAVE, |ms| (ms / TICK.as_millis() as u64).clamp(1, 25))
+    })
+}
+
+/// Pages a pass moves at most, up and down for room together:
+/// `VICTORY_PAGE_MOVE_MB` (1 to 1024 MiB), else [`MOST`]. A pass's moves
+/// reach the card at the kick that ends it, so more of them make that kick
+/// take longer.
+fn most() -> usize {
+    static ON: OnceLock<usize> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_PAGE_MOVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(MOST, |mb| ((mb.clamp(1, 1024) << 20) / K64 as u64) as usize)
+    })
+}
 const RETIRES: usize = 48;
 const VIEWS: usize = 4;
 const MOST_POOLS: usize = 255;
@@ -547,10 +578,10 @@ fn tick(ticks: u64) {
             });
         }
     }
-    if !ticks.is_multiple_of(WAVE) {
+    if !ticks.is_multiple_of(wave()) {
         return;
     }
-    let mut budget = MOST;
+    let mut budget = most();
     let mut plan: Vec<(Vec<(usize, usize, usize)>, bool, usize)> = Vec::new();
     let mut planned = |moves: Vec<Move>, most: usize, card: bool, what: usize, budget: &mut usize| {
         let runs = runs(moves, most.min(*budget));
@@ -641,10 +672,16 @@ fn tick(ticks: u64) {
             strike(paged, index);
         }
     }
+    // Every placement of the pass is told and every view it retired is
+    // marked: the guard goes before the kick. The kick is where the kernel
+    // moves the pages (and waits up to a second for that): under the guard,
+    // every title thread that touched a page for the first time meanwhile
+    // (`lazy::materialize`), any page, waited for the whole move. Now only
+    // a thread that touches a page being moved waits, in the kernel.
+    drop(moving);
     if moved != 0 {
         kick();
     }
-    drop(moving);
 }
 
 fn touched_by_processor(paged: &Paged, index: usize) -> bool {
