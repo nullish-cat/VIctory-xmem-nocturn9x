@@ -7248,6 +7248,8 @@ struct Presenter {
     meter: Meter,
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
+    /// Pre-UI/pre-panel scene copy fed to FidelityFX frame generation as HUDLessColor.
+    hudless: Option<ID3D12Resource>,
     panel: panel::Panel,
     /// Presents shown at an even pace (`pace`, VIctory-NVIDIA#4635).
     pace: pace::Pace,
@@ -7820,6 +7822,9 @@ impl Host {
                         p.color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
                         HDR_ACTIVE.store(false, Ordering::Relaxed);
                     }
+                    if let Some(old) = p.hudless.take() {
+                        retire_resource(old);
+                    }
                     (p.width, p.height, p.format) = (width, height, format);
                     if p.framegen {
                         crate::framegen::display(width, height, format.0);
@@ -7967,12 +7972,58 @@ impl Host {
                         );
                     }
                     let mut post = Vec::with_capacity(3);
-                    if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
-                        post.push(transition(
-                            texture,
-                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                            state,
-                        ));
+                    let fg_hudless = p.framegen
+                        && crate::framegen::hudless_on()
+                        && swap_format(desc.Format) == Some(format);
+                    if fg_hudless {
+                        if p.hudless.is_none() {
+                            p.hudless = make_hudless(&self.device, width, height, format);
+                        }
+                        if let Some(h) = p.hudless.as_ref() {
+                            copy.keep(h);
+                            let read_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                            list.ResourceBarrier(&[
+                                transition(
+                                    texture,
+                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                ),
+                                transition(h, read_state, D3D12_RESOURCE_STATE_COPY_DEST),
+                            ]);
+                            list.CopyResource(h, texture);
+                            list.ResourceBarrier(&[
+                                transition(h, D3D12_RESOURCE_STATE_COPY_DEST, read_state),
+                            ]);
+                            if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                                post.push(transition(
+                                    texture,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    state,
+                                ));
+                            }
+                            crate::framegen::hudless(Some((h.as_raw(), [width, height])));
+                        } else {
+                            crate::framegen::hudless(None);
+                            if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                                post.push(transition(
+                                    texture,
+                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                    state,
+                                ));
+                            }
+                        }
+                    } else {
+                        if p.framegen {
+                            crate::framegen::hudless(None);
+                        }
+                        if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                            post.push(transition(
+                                texture,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                state,
+                            ));
+                        }
                     }
                     if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                         post.push(transition(
@@ -8006,6 +8057,24 @@ impl Host {
                 ));
                 list.ResourceBarrier(&pre);
                 list.CopyResource(&back, texture);
+                if p.framegen && crate::framegen::hudless_on() && swap_format(desc.Format) == Some(format) {
+                    if p.hudless.is_none() {
+                        p.hudless = make_hudless(&self.device, width, height, format);
+                    }
+                    if let Some(h) = p.hudless.as_ref() {
+                        copy.keep(h);
+                        let read_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                        list.ResourceBarrier(&[transition(h, read_state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        list.CopyResource(h, texture);
+                        list.ResourceBarrier(&[transition(h, D3D12_RESOURCE_STATE_COPY_DEST, read_state)]);
+                        crate::framegen::hudless(Some((h.as_raw(), [width, height])));
+                    } else {
+                        crate::framegen::hudless(None);
+                    }
+                } else if p.framegen {
+                    crate::framegen::hudless(None);
+                }
             }
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
@@ -8176,11 +8245,46 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
+                hudless: None,
                 panel: panel::Panel::new(),
                 pace: pace::Pace::default(),
             })
         }
     }
+}
+
+fn make_hudless(
+    device: &ID3D12Device,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+) -> Option<ID3D12Resource> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(width),
+        Height: height,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+        ..Default::default()
+    };
+    let init = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let mut out: Option<ID3D12Resource> = None;
+    // SAFETY: plain default-heap 2D texture creation on a live device.
+    unsafe {
+        device
+            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, init, None, &mut out)
+            .ok()?
+    };
+    out
 }
 
 /// A visible top-level window of this process: the one the title made, if

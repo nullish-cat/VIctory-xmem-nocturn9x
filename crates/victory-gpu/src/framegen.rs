@@ -220,8 +220,14 @@ static PREPARED: AtomicU64 = AtomicU64::new(0);
 /// The folder of the PC FSR DLL (`VICTORY_FSR_DLL`), where AMD's loader and
 /// frame generation DLL are looked for.
 fn dir() -> Option<std::path::PathBuf> {
-    let dll = std::path::PathBuf::from(std::env::var_os("VICTORY_FSR_DLL").filter(|p| !p.is_empty())?);
-    dll.parent().map(std::path::Path::to_path_buf)
+    if let Some(dll) = std::env::var_os("VICTORY_FSR_DLL").filter(|p| !p.is_empty()) {
+        return std::path::PathBuf::from(dll)
+            .parent()
+            .map(std::path::Path::to_path_buf);
+    }
+    std::env::var_os("VICTORY_FIDELITYFX_DIR")
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
 }
 
 /// Whether `KLBF_FRAMEGEN=1` asks for frame generation, with the PC FSR
@@ -376,7 +382,10 @@ fn fsr3_of(on_card: &[(u64, String)], built_in: &[(u64, String)]) -> Option<u64>
 /// generation, picked by hand, so frame generation runs there too; noted in [`FSR3`].
 fn fsr3_providers(api: &Api, device: *mut std::ffi::c_void) {
     let null = std::ptr::null_mut();
-    let generator = fsr3_of(&versions(api, CREATE_FRAMEGEN, device), &versions(api, CREATE_FRAMEGEN, null));
+    let on_card = versions(api, CREATE_FRAMEGEN, device);
+    let built_in = versions(api, CREATE_FRAMEGEN, null);
+    tracing::info!(?on_card, ?built_in, "frame generation: available SDK providers");
+    let generator = fsr3_of(&on_card, &built_in);
     let swap_chain = generator.and_then(|_| {
         let built_in = versions(api, CREATE_SWAP_CHAIN_FOR_HWND, null);
         let on_card = versions(api, CREATE_SWAP_CHAIN_FOR_HWND, device);
@@ -386,6 +395,8 @@ fn fsr3_providers(api: &Api, device: *mut std::ffi::c_void) {
         tracing::info!("frame generation: no FSR 4 frame generation on this card (RX 9000 only); FSR 3.1's instead");
         FSR3[0].store(s, Ordering::Relaxed);
         FSR3[1].store(g, Ordering::Relaxed);
+    } else if on_card.iter().any(|v| kind_of(&v.1) == 4) {
+        tracing::info!("frame generation: FSR 4 ML frame generation offered by driver; using SDK pick");
     }
 }
 
@@ -716,7 +727,7 @@ fn configure(api: &Api, fg: &Framegen, frame: u64, enabled: bool) {
 /// interface interpolated with the scene). Nothing on Series X (one plane, the interface in it).
 pub fn hudless_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("KLBF_FG_HUDLESS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("KLBF_FG_HUDLESS").is_none_or(|v| v != "0"))
 }
 
 /// The scene alone for the next present ([`hudless_on`]), and its size; null: none this frame.

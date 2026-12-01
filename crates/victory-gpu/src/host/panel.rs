@@ -658,6 +658,10 @@ struct Snapshot {
     upscaler: &'static Upscaler,
     mode_tag: String,
     hdr_active: bool,
+    fg_on: bool,
+    fg_kind: u8,
+    fg_paused: bool,
+    fg_fps: f64,
     proc_cpu_pct: f64,
     proc_cores: f64,
     sys_cpu_pct: f64,
@@ -985,8 +989,12 @@ impl GdiSurface {
             COL_BG,
         );
 
-        let head = format!("{:5.1} FPS  {:5.1} ms", s.fps, s.ms);
-        self.text(self.font_head, 9, 6, HEAD_W, &head, fps_col(s.fps));
+        let (head, head_fps) = if s.fg_on && !s.fg_paused && s.fg_fps > 0.0 {
+            (format!("{:5.1} FPS ({:.0}r)", s.fg_fps, s.fps), s.fg_fps)
+        } else {
+            (format!("{:5.1} FPS  {:5.1} ms", s.fps, s.ms), s.fps)
+        };
+        self.text(self.font_head, 9, 6, HEAD_W, &head, fps_col(head_fps));
         // The size the title renders at, the output size, and what scales it;
         // just the size when it renders at the output size.
         let sizes = |upscaler: &str| {
@@ -999,11 +1007,22 @@ impl GdiSurface {
             }
         };
         let hdr = if s.hdr_active { "HDR:ON" } else { "HDR:OFF" };
+        let fg = if !s.fg_on {
+            "FG:OFF"
+        } else if s.fg_paused {
+            "FG:PAUSED"
+        } else {
+            match s.fg_kind {
+                4 => "FG:FSR4",
+                3 => "FG:FSR3",
+                _ => "FG:ON",
+            }
+        };
         let badge = if compact {
-            format!("{} | {hdr} | FG:OFF", sizes(s.upscaler.short))
+            format!("{} | {hdr} | {fg}", sizes(s.upscaler.short))
         } else {
             format!(
-                "VIctory {} | {} | {} | {hdr} | FG:OFF",
+                "VIctory {} | {} | {} | {hdr} | {fg}",
                 env!("VICTORY_BUILD"),
                 s.mode_tag,
                 sizes(s.upscaler.name)
@@ -1746,6 +1765,10 @@ impl Panel {
             upscaler,
             mode_tag,
             hdr_active: super::hdr_active(),
+            fg_on: crate::framegen::on(),
+            fg_kind: crate::framegen::kind(),
+            fg_paused: crate::framegen::paused(),
+            fg_fps: crate::framegen::shown_fps(),
             proc_cpu_pct: self.cpu.proc_pct,
             proc_cores: self.cpu.proc_cores,
             sys_cpu_pct: self.cpu.sys_pct,
@@ -1982,6 +2005,10 @@ mod tests {
             },
             mode_tag: "xmem RT".to_owned(),
             hdr_active: false,
+            fg_on: false,
+            fg_kind: 0,
+            fg_paused: false,
+            fg_fps: 0.0,
             proc_cpu_pct: if stress { 97.0 } else { 52.0 },
             proc_cores: if stress { 15.6 } else { 4.1 },
             sys_cpu_pct: if stress { 99.0 } else { 80.0 },
