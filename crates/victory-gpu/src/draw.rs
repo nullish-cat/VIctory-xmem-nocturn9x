@@ -423,6 +423,8 @@ pub(crate) struct State {
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
     reflection_miss: Option<ID3D12Resource>,
+    /// Colour texture resource and frame from the latest mirror mask draw.
+    mirror_colour: Option<(usize, u64)>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -506,6 +508,7 @@ impl State {
         self.ready.clear();
         self.root_side.clear();
         self.reflection_miss = None;
+        self.mirror_colour = None;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = true;
@@ -1609,6 +1612,18 @@ impl State {
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
+        }
+        // Mirror view indirect lighting (MiniVI#273): record colour on mask draw
+        // and inject room ambient right before the sky pass.
+        if let Some(part) = p.stages.iter().find_map(|s| s.shader.mirror) {
+            match part {
+                crate::mirror::Part::Mask => self.mirror_colour(p),
+                crate::mirror::Part::Sky => {
+                    if self.mirror_light(list) {
+                        self.replay(list);
+                    }
+                }
+            }
         }
         if !self.bind(list, p, false) {
             return false;
@@ -4070,6 +4085,9 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        if self.sky_miss_left_out(p) {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         let binding = crate::clock::Instant::now();
         let bound = self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true));
@@ -4179,6 +4197,94 @@ impl State {
 
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
+    fn mirror_colour(&mut self, p: &HostPipeline) {
+        for stage in &p.stages {
+            let t = stage.translated();
+            for u in t.used.iter().filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table) {
+                let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+                    continue;
+                };
+                let placed = crate::descriptor::host::placed_texture(&view);
+                let View::Shader(resource, _) = *placed.as_deref().unwrap_or(&view) else {
+                    continue;
+                };
+                let Some(texture) = crate::resource::host_resource(resource as This) else {
+                    continue;
+                };
+                // SAFETY: a live resource.
+                let d = unsafe { texture.GetDesc() };
+                if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && matches!(d.Format.0, 27..=29) {
+                    self.mirror_colour = Some((resource, crate::frame::current()));
+                    crate::mirror::note_colour(resource);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn mirror_light(&self, list: &HostList) -> bool {
+        let Some(&lit) = self.targets.first() else {
+            return false;
+        };
+        let Some(colour) = self
+            .mirror_colour
+            .filter(|&(_, f)| f == crate::frame::current())
+            .map(|(r, _)| r)
+            .or_else(crate::mirror::colour)
+        else {
+            return false;
+        };
+        if crate::mirror::level() == 0.0 || colour == lit {
+            return false;
+        }
+        let rect = match (self.scissors.first(), self.viewports.first()) {
+            (Some(rect), _) => *rect,
+            (None, Some(v)) => RECT {
+                left: v.TopLeftX as i32,
+                top: v.TopLeftY as i32,
+                right: (v.TopLeftX + v.Width) as i32,
+                bottom: (v.TopLeftY + v.Height) as i32,
+            },
+            (None, None) => return false,
+        };
+        let rtv_desc = self
+            .target_handles
+            .iter()
+            .find_map(|&h| crate::descriptor::rtv_record(h).filter(|r| r.resource as usize == lit))
+            .and_then(|r| r.desc());
+        crate::mirror::light(list, lit as This, rtv_desc.as_ref(), colour as This, rect)
+    }
+
+    /// Leaves out opaque/alpha `CS_RayMiss` when RT, sky-map ambient, and the
+    /// specular reflection stand-in are all off (`VICTORY_RAYMISS_SKIP=0` disables; MiniVI#273).
+    fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*SKIP.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_SKIP").is_none_or(|v| v != "0"))
+            || crate::pipeline::builder_runs()
+            || crate::ambient::specular_on()
+            || crate::ambient::sky_asked()
+        {
+            return false;
+        }
+        if p.stages.first().and_then(|s| s.shader.ambient) != Some(crate::ambient::Role::Miss) {
+            return false;
+        }
+        let layer = p
+            .stages
+            .first()
+            .map(|s| s.translated())
+            .and_then(|t| t.used.iter().find(|u| u.root == RootType::Constants))
+            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(Root::Constants(c)) => c.first().copied(),
+                _ => None,
+            })
+            .unwrap_or(u32::MAX);
+        matches!(layer, 0 | 1)
+    }
+
     fn ambient(&mut self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
         use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {

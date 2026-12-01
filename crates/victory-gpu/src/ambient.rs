@@ -347,6 +347,30 @@ pub(crate) fn specular() -> Option<(f32, f32)> {
     })
 }
 
+pub(crate) fn specular_on() -> bool {
+    specular().is_some()
+}
+
+/// Whether screen points have been gathered at least once (`crate::mirror`).
+static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For mirror views (`crate::mirror`): room cells/points buffers, active ambient
+/// settings, and whether screen points were gathered (MiniVI#273).
+pub(crate) fn around() -> Option<(&'static ID3D12Resource, &'static ID3D12Resource, f32, f32, bool)> {
+    let (level, constant) = match set() {
+        Set::Off => return None,
+        Set::Estimate(level) => (level, 0.0),
+        Set::Constant(level) => (0.0, level),
+        Set::Sky(_) => (floor(), 0.0),
+    };
+    let gathered = GATHERED.load(std::sync::atomic::Ordering::Relaxed);
+    if constant == 0.0 && !KEPT.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let pass = pass()?;
+    Some((&pass.cells, &pass.points, level, constant, gathered))
+}
+
 /// How the slow mean of the light around follows the frames
 /// (`VICTORY_AMBIENT_SETTLE=<time constant in ms>[,<jump factor>[,<fresh
 /// seconds>]]`; unset: 250,3; 0: 0.04 of the way a frame, as before, which is 25
@@ -1253,6 +1277,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 if constant <= 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
+                    GATHERED.store(true, Ordering::Relaxed);
                 }
                 run(
                     surface,

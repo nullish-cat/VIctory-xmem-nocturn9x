@@ -66,6 +66,9 @@ pub(crate) struct Shader {
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// A pixel program's part in a mirror's view (`crate::mirror`).
+    #[cfg(windows)]
+    pub(crate) mirror: Option<crate::mirror::Part>,
     /// Its part in the light probe (`crate::lightprobe`).
     #[cfg(windows)]
     pub(crate) probe: Option<crate::lightprobe::Role>,
@@ -129,6 +132,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 #[cfg(windows)]
                 ambient: (stage == "compute")
                     .then(|| crate::ambient::role(bytes))
+                    .flatten(),
+                #[cfg(windows)]
+                mirror: (stage == "pixel")
+                    .then(|| crate::mirror::part(bytes))
                     .flatten(),
                 #[cfg(windows)]
                 probe: crate::lightprobe::on()
