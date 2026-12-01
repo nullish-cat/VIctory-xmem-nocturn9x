@@ -712,6 +712,8 @@ struct Lower<'a> {
     fault_tag: Option<u32>,
     sick: bool,
     sick_marks: HashMap<u8, V>,
+    /// Cube image sites (`dim` 3) whose descriptor is a `TextureCubeArray`.
+    cube_arrays: HashSet<Site>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1404,7 +1406,8 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                     || matches!(inst.fields, Fields::Ds { .. })
                         && !(name.starts_with("ds_read")
                             || name.starts_with("ds_swizzle")
-                            || name.contains("permute"));
+                            || name.contains("permute")
+                            || name == "ds_nop");
                 if check && effect && !reserved && first_mask(firsts, inst.read(Reg::S(EXEC))) {
                     return Err((inst.machine.offset, EFFECT));
                 }
@@ -2724,6 +2727,7 @@ impl<'a> Lower<'a> {
             fault_tag: None,
             sick: false,
             sick_marks: HashMap::new(),
+            cube_arrays: super::cube_array::cube_arrays(p, x.res),
         }
     }
 
@@ -3837,7 +3841,12 @@ impl<'a> Lower<'a> {
         let is_mask = self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v);
         match self.vals.get(&v) {
             Some(&Val::Missing(_)) | None if self.mask_ok && is_mask => {
-                return self.mask_dword(v).map(Val::I32);
+                return match self.mask_dword(v) {
+                    Err(why) if why == MASK_ELSEWHERE && !(self.exchange.is_some() && !self.local) => {
+                        self.number_of_bits(v).unwrap_or(Err(why)).map(Val::I32)
+                    }
+                    other => other.map(Val::I32),
+                };
             }
             Some(&Val::Missing(w)) => return Err(w),
             Some(&val) => return Ok(val),
@@ -7572,6 +7581,9 @@ impl<'a> Lower<'a> {
             Some(Operand::Vector { reg, .. }) => Some(*reg),
             _ => None,
         };
+        if name == "ds_nop" {
+            return Ok(());
+        }
         if name == "ds_swizzle_b32" {
             // Bit 15 set: each lane of a quad picks a lane of it; else lanes
             // of each group of 32 combine their index with and/or/xor masks.
@@ -7636,6 +7648,52 @@ impl<'a> Lower<'a> {
                 self.read_lane(x, src)
             };
             let reg = dst_reg.ok_or("a swizzle result")?;
+            self.write(inst, Reg::V(reg), r, guard);
+            return Ok(());
+        }
+        if name == "ds_permute_b32" {
+            // Forward permute within each 32-lane half (VIctory-NVIDIA 63e485876 / VIctory-macOS#996).
+            self.cross_lane(false)?;
+            let a = self.vgprs(inst, addr.as_ref().ok_or("a permute address")?, 1)?[0];
+            let x = self.vgprs(inst, data.first().ok_or("a permute source")?, 1)?[0];
+            let me = self.lane_index();
+            let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+            let (o, two, k31, z) = (k(self, offset), k(self, 2), k(self, 31), k(self, 0));
+            let at = self.s.m.bin(c, Bin::Add, a, o);
+            let to = self.s.m.bin(c, Bin::LShr, at, two);
+            let mut to = self.s.m.bin(c, Bin::And, to, k31);
+            let host_wave64 = self.x.native.wave64 && self.halves.is_none();
+            if host_wave64 {
+                let hi = k(self, !31);
+                let base = self.s.m.bin(c, Bin::And, me, hi);
+                to = self.s.m.bin(c, Bin::Or, base, to);
+            }
+            let on = guard.unwrap_or_else(|| self.s.m.bool(true));
+            let i32t = self.s.t.i32;
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let ballot = self
+                .s
+                .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+            let (lo, hi) = (
+                self.s.m.extract(c, ballot, 0),
+                self.s.m.extract(c, ballot, 1),
+            );
+            let off = self.s.m.bool(false);
+            let mut r = z;
+            let lanes = if host_wave64 { 64 } else { 32 };
+            for src in 0..lanes {
+                let ks = k(self, src);
+                let word = if src < 32 { lo } else { hi };
+                let bit = k(self, 1u32 << (src & 31));
+                let m = self.s.m.bin(c, Bin::And, word, bit);
+                let running = self.s.m.cmp(c, pred::NE, m, z);
+                let t = self.read_lane(to, ks);
+                let v = self.read_lane(x, ks);
+                let eq = self.s.m.cmp(c, pred::EQ, t, me);
+                let hit = self.s.m.select(c, running, eq, off);
+                r = self.s.m.select(c, hit, v, r);
+            }
+            let reg = dst_reg.ok_or("a permute result")?;
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
         }
@@ -9241,6 +9299,71 @@ impl<'a> Lower<'a> {
         v.is_some_and(|v| self.x.st.masks.contains_key(&v))
     }
 
+    /// Clears the two low bits of a dword-aligned byte address (RDNA2 ISA 7 / 8.1.7).
+    fn align4(&mut self, byte: V) -> V {
+        if let Some(k) = self.s.m.int_value(byte) {
+            return if k & 3 == 0 { byte } else { self.s.m.i32(k as u32 & !3) };
+        }
+        let mask = self.s.m.i32(!3);
+        self.s.m.bin(self.cur, Bin::And, byte, mask)
+    }
+
+    /// Scalar bitwise result classified as a lane mask read as a number where no
+    /// ballot gives it (NonbigR e570dd5c / CS_TraceShadowRays_FullAdaptive).
+    fn number_of_bits(&mut self, v: Value) -> Option<Result<V, Why>> {
+        if self.mask_data != MaskData::Console
+            || self.x.st.highs.contains_key(&v)
+            || self.x.st.highs.values().any(|&l| l == v)
+        {
+            return None;
+        }
+        let inst = self
+            .x
+            .p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find(|i| i.writes.iter().any(|w| w.1 == v))?
+            .clone();
+        let Fields::Sop {
+            dst: Some(Operand::Scalar { code, .. }),
+            src,
+            ..
+        } = &inst.fields
+        else {
+            return None;
+        };
+        if inst.write(Reg::S(*code)) != Some(v) {
+            return None;
+        }
+        let (not_a, op, not_b, not_r) = match inst.name() {
+            "s_and_b32" => (false, Some(Bin::And), false, false),
+            "s_or_b32" => (false, Some(Bin::Or), false, false),
+            "s_xor_b32" => (false, Some(Bin::Xor), false, false),
+            "s_andn2_b32" => (false, Some(Bin::And), true, false),
+            "s_orn2_b32" => (false, Some(Bin::Or), true, false),
+            "s_nand_b32" => (false, Some(Bin::And), false, true),
+            "s_nor_b32" => (false, Some(Bin::Or), false, true),
+            "s_xnor_b32" => (false, Some(Bin::Xor), false, true),
+            "s_not_b32" => (true, None, false, false),
+            "s_mov_b32" => (false, None, false, false),
+            _ => return None,
+        };
+        let c = self.cur;
+        let ones = self.s.m.i32(u32::MAX);
+        let read = |l: &mut Self, k: usize, not: bool| -> Result<V, Why> {
+            let x = l.operand(&inst, src.get(k).ok_or("a missing operand")?)?;
+            Ok(if not { l.s.m.bin(c, Bin::Xor, x, ones) } else { x })
+        };
+        Some((|| {
+            let a = read(self, 0, not_a)?;
+            let Some(op) = op else { return Ok(a) };
+            let b = read(self, 1, not_b)?;
+            let r = self.s.m.bin(c, op, a, b);
+            Ok(if not_r { self.s.m.bin(c, Bin::Xor, r, ones) } else { r })
+        })())
+    }
+
     fn sop(&mut self, inst: &Inst) -> Result<(), Why> {
         let Fields::Sop { dst, src, imm } = &inst.fields else {
             unreachable!()
@@ -10202,6 +10325,9 @@ impl<'a> Lower<'a> {
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(inst, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
+        }
+        if super::vmem_align4() {
+            addr = self.align4(addr);
         }
         if matches!(src, Source::Built { address, .. } if address.param == CODE) {
             // A descriptor built around a table in the code.
@@ -12549,6 +12675,11 @@ impl<'a> Lower<'a> {
                     block: inner,
                     args: inner_args,
                 } if depth > 0 => self.descriptor_phi(*inner, inner_args, sampler, depth - 1)?,
+                Source::Constant(w)
+                    if !sampler && w[3] == 0 && super::shader::view_heap_limit() != 0 =>
+                {
+                    self.s.m.i32(super::shader::view_heap_limit())
+                }
                 _ => return Err(WHY),
             };
             incoming.push((index, at));
@@ -13497,9 +13628,32 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_mov_b32" => {
-                if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
+                if v.clamp || v.omod != 0 {
                     let a = f(self, 0)?;
                     return float(self, a);
+                }
+                if v.abs & 1 != 0 || v.neg & 1 != 0 {
+                    // RDNA2 moves the sign bit only: host fabs/fneg may flush denormals or quiet sNaN.
+                    let mut a = match self.src0 {
+                        Some(x) => x,
+                        None => {
+                            let op = *v.src.first().ok_or("a missing operand")?;
+                            let x = self.operand(inst, &op)?;
+                            match Self::sdwa_src(inst, 0) {
+                                Some((sel, sext)) => self.select_bits(x, sel, sext),
+                                None => x,
+                            }
+                        }
+                    };
+                    if v.abs & 1 != 0 {
+                        let m = self.s.m.i32(0x7FFF_FFFF);
+                        a = self.s.m.bin(c, Bin::And, a, m);
+                    }
+                    if v.neg & 1 != 0 {
+                        let m = self.s.m.i32(0x8000_0000);
+                        a = self.s.m.bin(c, Bin::Xor, a, m);
+                    }
+                    return int(self, a);
                 }
                 let a = s(self, 0)?;
                 int(self, a)
@@ -15950,8 +16104,24 @@ impl<'a> Lower<'a> {
                         (hi, Some(lo), 20, 31, 0x7FF)
                     }
                     _ => {
-                        let x = self.fsrc(inst, 0)?;
-                        (self.as_int(x), None, 23, 31, 0xFF)
+                        let Fields::Valu(v) = &inst.fields else {
+                            unreachable!()
+                        };
+                        let op = *v.src.first().ok_or("a missing operand")?;
+                        let x = self.operand(inst, &op)?;
+                        let mut x = match Self::sdwa_src(inst, 0) {
+                            Some((sel, sext)) => self.select_bits(x, sel, sext),
+                            None => x,
+                        };
+                        if v.abs & 1 != 0 {
+                            let m = self.s.m.i32(0x7FFF_FFFF);
+                            x = self.s.m.bin(c, Bin::And, x, m);
+                        }
+                        if v.neg & 1 != 0 {
+                            let s = self.s.m.i32(0x8000_0000);
+                            x = self.s.m.bin(c, Bin::Xor, x, s);
+                        }
+                        (x, None, 23, 31, 0xFF)
                     }
                 };
                 let mask = self.src(inst, 1)?;
@@ -16406,6 +16576,26 @@ impl<'a> Lower<'a> {
     }
 
     /// Channel `ch` of input row `row` evaluated as `eval` says, as raw bits.
+    fn read_at_center_too(&self, row: u8, ch: u8, center: u8) -> bool {
+        self.interps.values().any(|i| match **i {
+            Interp::Interpolated {
+                attribute,
+                barycentric,
+                ..
+            } => {
+                attribute.row == row
+                    && attribute.channel == ch
+                    && !attribute.high
+                    && match barycentric {
+                        Barycentric::PerspectiveCenter => center == 2,
+                        Barycentric::LinearCenter => center == 4,
+                        _ => false,
+                    }
+            }
+            _ => false,
+        })
+    }
+
     fn eval_channel(&mut self, row: u8, ch: u8, eval: Eval) -> Result<V, Why> {
         let (id, col) = self
             .find_input(row, ch)
@@ -16414,7 +16604,18 @@ impl<'a> Lower<'a> {
             Eval::Mode(mode) => mode,
             Eval::Weights { .. } => 1,
         };
+        // Read at both center and centroid: declare at center and evaluate centroid
+        // with evalCentroid (VIctory-NVIDIA 9f155ce3d / VIctory-macOS#996).
+        let centroid = matches!(eval, Eval::Mode(3 | 5)) && self.read_at_center_too(row, ch, mode - 1);
         let e = &mut self.s.inputs[id];
+        if centroid && e.comp == 9 && (e.usage == 0 || e.interp == mode - 1) {
+            e.interp = mode - 1;
+            e.usage |= 1 << col;
+            let entry = self.s.entry;
+            let args = [self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(col)];
+            let v = self.s.op(entry, "evalCentroid.f32", Attr::ReadNone, self.s.t.f32, 89, &args);
+            return Ok(self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.i32));
+        }
         if e.interp != mode && e.usage != 0 {
             return Err("one input interpolated two ways");
         }
@@ -16524,7 +16725,7 @@ impl<'a> Lower<'a> {
                 || name.starts_with("image_gather")
                 || name == "image_get_resinfo" =>
             {
-                (5, 3)
+                (if self.cube_arrays.contains(&site) { 9 } else { 5 }, 3)
             }
             4 => (6, 2),
             5 => (7, 3),
@@ -16867,11 +17068,15 @@ impl<'a> Lower<'a> {
                 return Err("an image result");
             };
             for (k, ch) in (0..4u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
-                let x = if ch == 3 && uav || !present[ch as usize] {
+                let mut x = if ch == 3 && uav || !present[ch as usize] {
                     one
                 } else {
                     self.s.m.extract(c, d, ch)
                 };
+                if kind == 9 && ch == 2 {
+                    let six = self.s.m.i32(6);
+                    x = self.s.m.bin(c, Bin::Mul, x, six);
+                }
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -16923,7 +17128,7 @@ impl<'a> Lower<'a> {
             // gradients (x then y) come before the coordinates.
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
-            let grads = if kind == 5 { 2 } else { spatial };
+            let grads = if matches!(kind, 5 | 9) { 2 } else { spatial };
             let deriv_regs = if op == 63 {
                 if *a16 { grads.div_ceil(2) } else { grads }
             } else {
@@ -16940,7 +17145,7 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
+            if matches!(kind, 5 | 9) && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             // A level query takes no array slice (the code may pass anything
@@ -16950,9 +17155,12 @@ impl<'a> Lower<'a> {
                 let x = addr_packed(self, coord_base, k)?;
                 *slot = to_float(self, x);
             }
-            if kind == 5 {
-                let dir = self.cube_direction(cs[0], cs[1], cs[2]);
+            if matches!(kind, 5 | 9) {
+                let (dir, slice) = self.cube_direction(cs[0], cs[1], cs[2], kind == 9);
                 cs[..3].copy_from_slice(&dir);
+                if let Some(slice) = slice {
+                    cs[3] = slice;
+                }
             }
             if *unorm {
                 // Texel coordinates: divided by the size of level 0.
@@ -16997,7 +17205,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if matches!(kind, 5 | 9) {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -17144,7 +17352,7 @@ impl<'a> Lower<'a> {
                         call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
                     }
                 }
-                63 if kind == 5 => {
+                63 if matches!(kind, 5 | 9) => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
@@ -17232,6 +17440,9 @@ impl<'a> Lower<'a> {
                     }
                     if dmask.count_ones() != 1 {
                         return Err("a gather of several channels");
+                    }
+                    if offset_word && matches!(kind, 5 | 9) {
+                        return Err("a cube gather with an offset");
                     }
                     if matches!(name, "image_gather4_l" | "image_gather4_l_o")
                         && coords == 2
@@ -17322,6 +17533,63 @@ impl<'a> Lower<'a> {
                     } else {
                         args.extend(&os[..2]);
                         args.push(self.s.m.i32(dmask.trailing_zeros()));
+                        // CS_Tiling_Generate_Opaque: stencil-plane SRV gather returns uint4 (VIctory-NVIDIA#4647).
+                        if name == "image_gather4_lz"
+                            && *dmask == 2
+                            && !*d16
+                            && kind == 2
+                            && inst.machine.offset == 0xe4
+                            && sampler_choice.is_none()
+                            && matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads == [8, 8, 1])
+                            && super::container::hash(&self.x.native.code)
+                                == [
+                                    0x76, 0xc2, 0xab, 0xcc, 0x80, 0x31, 0xf7, 0x0e,
+                                    0xf2, 0x99, 0x06, 0x84, 0x05, 0x39, 0x5f, 0xc0,
+                                ]
+                            && let Some((integer, _)) = self.integer_view(src)?
+                        {
+                            let Operand::Vector { reg, .. } = *data else {
+                                return Err("a gather result");
+                            };
+                            let int_handle = self.handle(site, src, false, (props.0, (4 << 8) | 5))?;
+                            let (ui, fp, join) = (
+                                self.s.m.new_block(),
+                                self.s.m.new_block(),
+                                self.s.m.new_block(),
+                            );
+                            self.s.m.terminate(c, Term::CondBr(integer, ui, fp));
+                            let int_ret =
+                                self.s.m.named_struct("dx.types.ResRet.i32", vec![self.s.t.i32; 5]);
+                            let float = self.s.op(
+                                fp,
+                                "textureGather.f32",
+                                Attr::ReadOnly,
+                                self.s.t.res_ret,
+                                73,
+                                &args,
+                            );
+                            args[0] = int_handle;
+                            let uint = self.s.op(
+                                ui,
+                                "textureGather.i32",
+                                Attr::ReadOnly,
+                                int_ret,
+                                73,
+                                &args,
+                            );
+                            self.s.m.terminate(ui, Term::Br(join));
+                            self.s.m.terminate(fp, Term::Br(join));
+                            self.cur = join;
+                            for ch in 0..4 {
+                                let u = self.s.m.extract(ui, uint, ch);
+                                let f = self.s.m.extract(fp, float, ch);
+                                let bits = self.s.m.cast(fp, Cast::Bitcast, f, self.s.t.i32);
+                                let v = self.s.m.phi(join, self.s.t.i32);
+                                self.s.m.set_phi(v, vec![(u, ui), (bits, fp)]);
+                                self.write(inst, Reg::V(reg + ch as u8), v, guard);
+                            }
+                            return Ok(());
+                        }
                         call_sample(self, "textureGather.f32", 73, &args, &mut gathered)
                     }
                 }
@@ -17402,7 +17670,7 @@ impl<'a> Lower<'a> {
     /// host's cube sampling turns back into the same texel.
     // shortcut: the view is taken as a cube, not a cube array (whose face
     // operand adds 8 × the slice).
-    fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
+    fn cube_direction(&mut self, s: V, t: V, face: V, array: bool) -> ([V; 3], Option<V>) {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
         let (two, three) = (k(self, 2.0), k(self, 3.0));
@@ -17416,22 +17684,31 @@ impl<'a> Lower<'a> {
             self.s.m.bin(c, Bin::Sub, z, v),
         );
         let (one, mone) = (k(self, 1.0), k(self, -1.0));
-        let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
-        // Per face +x, -x, +y, -y, +z, -z.
+        let idx = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let seven = self.s.m.i32(7);
+        let f = self.s.m.bin(c, Bin::And, idx, seven);
+        let slice = array.then(|| {
+            let k3 = self.s.m.i32(3);
+            let s = self.s.m.bin(c, Bin::LShr, idx, k3);
+            self.s.m.cast(c, Cast::UiToFp, s, self.s.t.f32)
+        });
+        // Per face +x, -x, +y, -y, +z, -z (6 and 7 clamp to -z on RDNA2).
         let table = [
             [one, mone, u, u, u, nu],
             [nv, nv, one, mone, nv, nv],
             [nu, u, v, nv, one, mone],
         ];
-        table.map(|row| {
+        let dir = table.map(|row| {
             let mut r = row[0];
             for (n, &x) in row.iter().enumerate().skip(1) {
                 let kn = self.s.m.i32(n as u32);
-                let is = self.s.m.cmp(c, pred::EQ, f, kn);
+                let p = if n == 5 { pred::IUGE } else { pred::EQ };
+                let is = self.s.m.cmp(c, p, f, kn);
                 r = self.s.m.select(c, is, x, r);
             }
             r
-        })
+        });
+        (dir, slice)
     }
 
     fn written_dword(&mut self, byte: V) {
@@ -17889,6 +18166,16 @@ impl<'a> Lower<'a> {
                 self.write(inst, Reg::V(reg), r, None);
             }
             return Ok(());
+        }
+        if !typed && format.is_none() && super::vmem_align4() {
+            // Dword-or-wider buffer accesses clear the two low byte-address bits (RDNA2 ISA 8.1.7).
+            if let Some(i) = index
+                && used.is_some_and(|u| u.stride == 1)
+            {
+                off = self.s.m.bin(self.cur, Bin::Add, i, off);
+                index = None;
+            }
+            off = self.align4(off);
         }
         if store {
             let regs = if d16 { count.div_ceil(2) } else { count };

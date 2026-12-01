@@ -1327,6 +1327,21 @@ fn view_kind(view: &View) -> u32 {
         Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => {
             VIEW_INTEGER | VIEW_SIGNED
         }
+        None => {
+            // Stencil-plane SRVs return unsigned integer texels for gathers (VIctory-NVIDIA#4647).
+            let format = match view {
+                View::Shader(_, Some(d)) if matches!(d[1], 4 | 5) => d[0],
+                View::Placed(false, resource, d) if resource[0] == 3 && matches!(d[1], 4 | 5) => {
+                    d[0]
+                }
+                _ => 0,
+            };
+            if matches!(crate::resource::pc_format(format), 22 | 47) {
+                VIEW_INTEGER
+            } else {
+                0
+            }
+        }
         _ => 0,
     }
 }

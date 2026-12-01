@@ -668,12 +668,22 @@ impl Shader {
                 }
             }
         }
+        let sink = super::shader_sink();
+        let pixel = self.pixel && self.threads.is_none() && self.geometry.is_none();
+        if sink == 2 || (sink != 0 && self.mesh.is_some()) || (sink == 3 && pixel) {
+            self.m.sink();
+        }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
         // picked from the heap (VIctory a1a2077a).
         let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
         if !self.root_uavs.is_empty() && !self.pixel && !compute {
             self.flags |= flags::UAVS_EVERY_STAGE;
+        }
+        if self.pixel {
+            container::one_mode_a_row(&mut self.inputs, true);
+        } else {
+            container::one_mode_a_row(&mut self.outputs, false);
         }
         let mut resources = None;
         let mut bindings = Vec::new();

@@ -108,6 +108,9 @@ fn build() -> [u8; 32] {
             "VICTORY_VIEW_IDENTITY",
             "VICTORY_REC_BOUNDS",
             "VICTORY_QUAD_GUARD",
+            "VICTORY_EARLY_DEPTH",
+            "VICTORY_SHADER_SINK",
+            "VICTORY_VMEM_ALIGN4",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

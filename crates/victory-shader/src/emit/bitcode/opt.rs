@@ -109,6 +109,18 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+    idom: Vec<usize>,
+}
+
+fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+    while b != a {
+        let p = idom[b];
+        if p == b || p == usize::MAX {
+            return false;
+        }
+        b = p;
+    }
+    true
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -348,6 +360,7 @@ impl Module {
             order,
             children,
             preds,
+            idom,
         }
     }
 
@@ -1227,6 +1240,183 @@ impl Module {
                 *f = new[*f as usize];
             }
         }
+    }
+
+    /// Moves reads of constant buffers and, in a program that stores to no
+    /// memory, of buffers and images (plus casts/extracts) down to the nearest
+    /// dominator of all uses (never into a deeper loop) to cut peak VGPR
+    /// pressure (VIctory-NVIDIA#4683).
+    pub(crate) fn sink(&mut self) -> usize {
+        #[derive(Clone, Copy)]
+        enum Reader {
+            Inst(u32),
+            End(usize),
+        }
+        const OUTPUTS: [&str; 6] = [
+            "storeOutput",
+            "storePatchConstant",
+            "storeVertexOutput",
+            "storePrimitiveOutput",
+            "emitIndices",
+            "setMeshOutputCounts",
+        ];
+        const SUNK_READS: [&str; 5] = [
+            "rawBufferLoad",
+            "bufferLoad",
+            "textureLoad",
+            "sampleLevel",
+            "textureGather",
+        ];
+        if self.blocks.is_empty() {
+            return 0;
+        }
+        let effects = self.effects();
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        let mut loops: Vec<(usize, Vec<bool>)> = Vec::new();
+        for &b in &tree.order {
+            for &h in successors(self.blocks[b].term).iter() {
+                if !dominates(&tree.idom, h, b) {
+                    continue;
+                }
+                let at = match loops.iter().position(|l| l.0 == h) {
+                    Some(at) => at,
+                    None => {
+                        let mut blocks = vec![false; n];
+                        blocks[h] = true;
+                        loops.push((h, blocks));
+                        loops.len() - 1
+                    }
+                };
+                let mut stack = vec![b];
+                while let Some(x) = stack.pop() {
+                    if !loops[at].1[x] {
+                        loops[at].1[x] = true;
+                        stack.extend(tree.preds[x].iter().copied());
+                    }
+                }
+            }
+        }
+        let mut depth = vec![0usize; n];
+        for &b in &tree.order[1..] {
+            depth[b] = depth[tree.idom[b]] + 1;
+        }
+        let name = |f: usize| {
+            let name = &self.funcs[f].name;
+            name.strip_prefix("dx.op.").unwrap_or(name)
+        };
+        let stores = tree.order.iter().any(|&b| {
+            self.blocks[b].body.iter().any(|&i| match &self.insts[i as usize].op {
+                Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+                Op::Call(f, _) => {
+                    let f = *f as usize;
+                    effects[f] == Effect::Writes && !OUTPUTS.iter().any(|o| name(f).starts_with(o))
+                }
+                _ => false,
+            })
+        });
+        let sunk: Vec<bool> = (0..self.funcs.len())
+            .map(|f| match effects[f] {
+                Effect::Pure => name(f).starts_with("cbufferLoadLegacy"),
+                Effect::Reads => !stores && SUNK_READS.iter().any(|r| name(f).starts_with(r)),
+                _ => false,
+            })
+            .collect();
+        let movable = |op: &Op| match op {
+            Op::Cast(..) | Op::Extract(..) => true,
+            Op::Call(f, _) => sunk[*f as usize],
+            _ => false,
+        };
+        let mut home = vec![usize::MAX; self.insts.len()];
+        let mut readers: Vec<Vec<Reader>> = vec![Vec::new(); self.insts.len()];
+        let mut pinned = vec![false; self.insts.len()];
+        for &b in &tree.order {
+            let blk = &self.blocks[b];
+            for &i in blk.phis.iter().chain(&blk.body) {
+                home[i as usize] = b;
+            }
+            for &i in &blk.phis {
+                if let Op::Phi(inc) = &self.insts[i as usize].op {
+                    for &(v, from) in inc {
+                        if let V::Inst(j) = v {
+                            readers[j as usize].push(Reader::End(from));
+                            pinned[j as usize] |= tree.idom[from] == usize::MAX;
+                        }
+                    }
+                }
+            }
+            for &i in &blk.body {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(j) = v {
+                        readers[j as usize].push(Reader::Inst(i));
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(j), ..)) = blk.term {
+                readers[j as usize].push(Reader::End(b));
+            }
+        }
+        let common = |mut a: usize, mut b: usize| {
+            while depth[a] > depth[b] {
+                a = tree.idom[a];
+            }
+            while depth[b] > depth[a] {
+                b = tree.idom[b];
+            }
+            while a != b {
+                a = tree.idom[a];
+                b = tree.idom[b];
+            }
+            a
+        };
+        let mut moved = 0;
+        for &b in tree.order.iter().rev() {
+            for &i in self.blocks[b].body.clone().iter().rev() {
+                if !movable(&self.insts[i as usize].op)
+                    || readers[i as usize].is_empty()
+                    || pinned[i as usize]
+                {
+                    continue;
+                }
+                let at = |r: &Reader| match *r {
+                    Reader::Inst(u) => home[u as usize],
+                    Reader::End(e) => e,
+                };
+                let rs = &readers[i as usize];
+                let mut to = rs[1..].iter().fold(at(&rs[0]), |t, r| common(t, at(r)));
+                while loops.iter().any(|l| l.1[to] && !l.1[b]) {
+                    to = tree.idom[to];
+                }
+                let first = |body: &[u32]| {
+                    rs.iter()
+                        .filter_map(|r| match *r {
+                            Reader::Inst(u) if home[u as usize] == to => {
+                                body.iter().position(|&x| x == u)
+                            }
+                            _ => None,
+                        })
+                        .min()
+                        .unwrap_or(body.len())
+                };
+                if to == b {
+                    let body = &mut self.blocks[b].body;
+                    let cur = body.iter().position(|&x| x == i).unwrap();
+                    let pos = first(body.as_slice());
+                    if pos <= cur + 1 {
+                        continue;
+                    }
+                    body.remove(cur);
+                    body.insert(pos - 1, i);
+                } else {
+                    self.blocks[b].body.retain(|&x| x != i);
+                    let pos = first(self.blocks[to].body.as_slice());
+                    self.blocks[to].body.insert(pos, i);
+                    home[i as usize] = to;
+                }
+                moved += 1;
+            }
+        }
+        moved
     }
 }
 

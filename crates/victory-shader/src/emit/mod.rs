@@ -82,6 +82,7 @@
 
 mod bitcode;
 mod container;
+mod cube_array;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
@@ -260,6 +261,34 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
             None => v.parse().ok(),
         });
     parsed.map_or(unset, |n| n & all)
+}
+
+/// Whether pixel shaders requesting early depth (`DB_SHADER_CONTROL` bit 12)
+/// enable `EARLY_DEPTH_STENCIL` (on unless `VICTORY_EARLY_DEPTH=0`, excluding
+/// depth/stencil/coverage exports; victory-reloaded c6c6cde / ReVIctory).
+pub fn early_depth_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_EARLY_DEPTH").is_none_or(|v| v != "0"))
+}
+
+/// Which programs run `Module::sink` (`VICTORY_SHADER_SINK`: unset/`3` mesh
+/// and pixel, `1` mesh only, `0` off, `2` all; VIctory-NVIDIA#4683).
+pub fn shader_sink() -> u8 {
+    static SINK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *SINK.get_or_init(|| match crate::envs::var("VICTORY_SHADER_SINK").ok().as_deref().map(str::trim) {
+        Some("0") => 0,
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 3,
+    })
+}
+
+/// Whether dword-or-wider buffer accesses and scalar buffer loads clear the
+/// two low address bits as on RDNA2 (on unless `VICTORY_VMEM_ALIGN4=0`;
+/// VIctory-NVIDIA 844200e93 / VIctory-macOS#996).
+pub fn vmem_align4() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_VMEM_ALIGN4").is_none_or(|v| v != "0"))
 }
 
 /// The build of the translator: a hash of this crate's sources (`build.rs`).
@@ -905,20 +934,15 @@ fn emit_program(
         }
         _ => 0,
     };
-    // The cell-window prepass must test depth before the shader runs.
-    // With the late test, the pane is visible across the character's hair
-    // (VI-BR-PORT 34ceddaa and ed21d00d). Limit the change to that program.
-    const CELL_WINDOW_PREPASS: &str =
-        "d16aa6328e7f5025ea1252a86a511e4d8dc2a674a8c77aa0db7d8f4c66b51cb9";
     const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
     const DEPTH_OR_COVERAGE_EXPORT: u32 = 0b111 | 1 << 8;
-    let early_depth = matches!(
+    let early_depth = early_depth_enabled()
+        && matches!(
         &native.io,
         crate::native::StageIo::Ps { db_shader_control, .. }
             if db_shader_control & DEPTH_BEFORE_SHADER != 0
                 && db_shader_control & DEPTH_OR_COVERAGE_EXPORT == 0
-    ) && !outputs.iter().any(|out| matches!(out.kind, 14 | 17..=20))
-        && blake3::hash(c.bytes).to_hex().as_str() == CELL_WINDOW_PREPASS;
+    ) && !outputs.iter().any(|out| matches!(out.kind, 14 | 17..=20));
     let l = lower::lower_with_exits(
         &lower::Parts {
             native,
