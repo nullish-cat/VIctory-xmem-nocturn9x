@@ -2513,7 +2513,7 @@ impl HostHeap {
             let old = view_at(shown as u32, (shown >> 32) as u32);
             let kept = old.is_some_and(|old| match kin(&old, &view) {
                 Kin::Same => true,
-                kin => crate::resource::room_lately() && kin.kept(KEEP_SHOWN),
+                kin => crate::resource::room_lately() && kin.kept(keep_shown()),
             });
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
@@ -3103,7 +3103,7 @@ impl HostHeap {
         };
         let kin = kin(&old, &new);
         if !is_texture_view(&old)
-            || !(kin == Kin::Same || crate::resource::room_lately() && kin.kept(KEEP_SHOWN))
+            || !(kin == Kin::Same || crate::resource::room_lately() && kin.kept(keep_shown()))
         {
             return false;
         }
@@ -3422,7 +3422,7 @@ impl HostHeap {
                 // And of another texture that can stand for it: black, then
                 // grey for a frame or two is what popped.
                 if is_texture_view(&old) {
-                    let kept = crate::resource::room_lately() && kin.kept(KEEP_SHOWN);
+                    let kept = crate::resource::room_lately() && kin.kept(keep_shown());
                     rewritten(kin, kept);
                     if kept {
                         drop(held);
@@ -3455,7 +3455,7 @@ impl HostHeap {
                 let old = view_at(shown as u32, (shown >> 32) as u32);
                 let kept = old.is_some_and(|old| match kin(&old, &view) {
                     Kin::Same => true,
-                    kin => crate::resource::room_lately() && kin.kept(KEEP_SHOWN),
+                    kin => crate::resource::room_lately() && kin.kept(keep_shown()),
                 });
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
@@ -5016,11 +5016,20 @@ fn kin(old: &View, new: &View) -> Kin {
     }
 }
 
-/// Which texture a slot that is written with a view of another goes on
-/// showing until the new one is made and its upload has run: 1: one of the
-/// same kind in another place or size (2 would be any of the same dimension;
-/// with 0 it reads as zeros, then as the neutral texture).
-const KEEP_SHOWN: u8 = 1;
+/// Which texture a slot written with a view of another keeps showing until
+/// the new one's upload has run (`VICTORY_KEEP_SHOWN`, default `2`,
+/// VIctory-NVIDIA#4602): 2 = any same-dimension texture (cuts high-speed
+/// foliage/environment black/green stand-in flashes); 1 = same kind/size
+/// only; 0 = drop to neutral stand-in immediately.
+fn keep_shown() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        std::env::var("VICTORY_KEEP_SHOWN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(2)
+    })
+}
 
 /// Slots that showed a texture and were written with a view of another,
 /// since the start, by [`Kin`] (moved, sized, other, none), and those of

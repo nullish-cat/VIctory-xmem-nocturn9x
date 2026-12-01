@@ -809,12 +809,12 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
-/// `VICTORY_WAIT_SHARE=0` disables omitting consecutive full title waits when
+/// `VICTORY_WAIT_SHARE=1` (opt-in) omits consecutive full title waits when
 /// only state/binding opcodes ran since the previous full wait on the same
 /// host list during `thin::translate` (MiniVI#267).
 fn wait_share() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_SHARE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_SHARE").is_some_and(|v| v == "1"))
 }
 
 thread_local! {
