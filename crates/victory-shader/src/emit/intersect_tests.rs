@@ -632,6 +632,14 @@ fn the_64_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
 }
 
 #[test]
+fn the_triangle_node_read_as_a_whole_matches_the_reference_on_the_card() {
+    // The triangle leaf reads the node's whole 64 bytes in one run of loads
+    // instead of the id dword and each vertex at its own offset (VKtory#36).
+    let _memory = Memory::at(BASE);
+    run(true, WHOLE, BASE + u64::from(NODES), true);
+}
+
+#[test]
 fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
     // The title's other way: the structure's address in the descriptor
     // (in 256-byte units, 40 bits), a 32-bit pointer from there. Here with
