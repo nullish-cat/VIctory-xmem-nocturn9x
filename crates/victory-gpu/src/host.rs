@@ -314,45 +314,11 @@ fn sweep() {
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
-    // Run periodic memory/pool trimming off the submit thread on a single
-    // background worker so sweeps do not stall frame submission.
-    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
-    if RUNNING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let tx = TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
-        std::thread::Builder::new()
-            .name("victory-sweep".into())
-            .spawn(move || {
-                for () in rx {
-                    crate::pool::room(host().and_then(|h| h.video_memory()));
-                    crate::pipeline::trim_library();
-                    crate::shadow::let_go_idle();
-                    crate::texture::let_go_idle();
-                    crate::resource::let_go_idle();
-                    RUNNING.store(false, Ordering::Release);
-                }
-            })
-            .ok()
-            .map(|_| tx)
-    });
-    match tx {
-        Some(tx) => {
-            if tx.try_send(()).is_err() {
-                RUNNING.store(false, Ordering::Release);
-            }
-        }
-        None => {
-            crate::pool::room(host().and_then(|h| h.video_memory()));
-            crate::pipeline::trim_library();
-            crate::shadow::let_go_idle();
-            crate::texture::let_go_idle();
-            crate::resource::let_go_idle();
-            RUNNING.store(false, Ordering::Release);
-        }
-    }
+    crate::pool::room(host().and_then(|h| h.video_memory()));
+    crate::pipeline::trim_library();
+    crate::shadow::let_go_idle();
+    crate::texture::let_go_idle();
+    crate::resource::let_go_idle();
 }
 
 /// Whether the PC's memory shared with the card is over 80 % of its budget
@@ -7248,8 +7214,8 @@ struct Presenter {
     meter: Meter,
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
-    /// Pre-UI/pre-panel scene copy fed to FidelityFX frame generation as HUDLessColor.
-    hudless: Option<ID3D12Resource>,
+    /// Per-back-buffer pre-UI/pre-panel scene copies fed to FidelityFX frame generation as HUDLessColor.
+    hudless: [Option<ID3D12Resource>; BUFFERS as usize],
     panel: panel::Panel,
     /// Presents shown at an even pace (`pace`, VIctory-NVIDIA#4635).
     pace: pace::Pace,
@@ -7822,8 +7788,10 @@ impl Host {
                         p.color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
                         HDR_ACTIVE.store(false, Ordering::Relaxed);
                     }
-                    if let Some(old) = p.hudless.take() {
-                        retire_resource(old);
+                    for slot in &mut p.hudless {
+                        if let Some(old) = slot.take() {
+                            retire_resource(old);
+                        }
                     }
                     (p.width, p.height, p.format) = (width, height, format);
                     if p.framegen {
@@ -7976,10 +7944,11 @@ impl Host {
                         && crate::framegen::hudless_on()
                         && swap_format(desc.Format) == Some(format);
                     if fg_hudless {
-                        if p.hudless.is_none() {
-                            p.hudless = make_hudless(&self.device, width, height, format);
+                        let hslot = &mut p.hudless[index as usize % BUFFERS as usize];
+                        if hslot.is_none() {
+                            *hslot = make_hudless(&self.device, width, height, format);
                         }
-                        if let Some(h) = p.hudless.as_ref() {
+                        if let Some(h) = hslot.as_ref() {
                             copy.keep(h);
                             let read_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
                                 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -8058,10 +8027,11 @@ impl Host {
                 list.ResourceBarrier(&pre);
                 list.CopyResource(&back, texture);
                 if p.framegen && crate::framegen::hudless_on() && swap_format(desc.Format) == Some(format) {
-                    if p.hudless.is_none() {
-                        p.hudless = make_hudless(&self.device, width, height, format);
+                    let hslot = &mut p.hudless[index as usize % BUFFERS as usize];
+                    if hslot.is_none() {
+                        *hslot = make_hudless(&self.device, width, height, format);
                     }
-                    if let Some(h) = p.hudless.as_ref() {
+                    if let Some(h) = hslot.as_ref() {
                         copy.keep(h);
                         let read_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
                             | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -8245,7 +8215,7 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
-                hudless: None,
+                hudless: [const { None }; BUFFERS as usize],
                 panel: panel::Panel::new(),
                 pace: pace::Pace::default(),
             })
