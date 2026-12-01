@@ -1463,6 +1463,7 @@ extern "system" fn clear_rtv(
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
+        list.target_written(record.resource);
         #[cfg(feature = "diagnostics")]
         crate::capture::trace(list, &[record.resource as usize], &[], "after-clear");
     }

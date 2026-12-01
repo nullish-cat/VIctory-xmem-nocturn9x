@@ -314,11 +314,45 @@ fn sweep() {
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
-    crate::pool::room(host().and_then(|h| h.video_memory()));
-    crate::pipeline::trim_library();
-    crate::shadow::let_go_idle();
-    crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
+    // Run periodic memory/pool trimming off the submit thread on a single
+    // background worker so sweeps do not stall frame submission.
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        std::thread::Builder::new()
+            .name("victory-sweep".into())
+            .spawn(move || {
+                for () in rx {
+                    crate::pool::room(host().and_then(|h| h.video_memory()));
+                    crate::pipeline::trim_library();
+                    crate::shadow::let_go_idle();
+                    crate::texture::let_go_idle();
+                    crate::resource::let_go_idle();
+                    RUNNING.store(false, Ordering::Release);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    match tx {
+        Some(tx) => {
+            if tx.try_send(()).is_err() {
+                RUNNING.store(false, Ordering::Release);
+            }
+        }
+        None => {
+            crate::pool::room(host().and_then(|h| h.video_memory()));
+            crate::pipeline::trim_library();
+            crate::shadow::let_go_idle();
+            crate::texture::let_go_idle();
+            crate::resource::let_go_idle();
+            RUNNING.store(false, Ordering::Release);
+        }
+    }
 }
 
 /// Whether the PC's memory shared with the card is over 80 % of its budget
@@ -3264,6 +3298,7 @@ pub(crate) mod image_fence;
 pub(crate) mod indirects;
 pub mod node_test;
 mod panel;
+mod pace;
 mod place;
 pub(crate) mod rec;
 #[cfg(test)]
@@ -5029,6 +5064,19 @@ impl HostList {
     /// through unordered access: if it is of a kind copied back
     /// ([`crate::texback`]), the list copies it when it closes.
     pub(crate) fn texture_written(&self, resource: crate::object::This) {
+        self.want_back(resource);
+    }
+
+    /// A draw or clear writes render target `resource`: copy back listed
+    /// water/CPU-read kinds unless `VICTORY_TEXTURE_BACK_TARGETS=0` (VIctory-NVIDIA#4674).
+    pub(crate) fn target_written(&self, resource: crate::object::This) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_BACK_TARGETS").is_none_or(|v| v != "0")) {
+            self.want_back(resource);
+        }
+    }
+
+    fn want_back(&self, resource: crate::object::This) {
         if !crate::texback::wanted(resource) {
             return;
         }
@@ -7201,6 +7249,32 @@ struct Presenter {
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
     panel: panel::Panel,
+    /// Presents shown at an even pace (`pace`, VIctory-NVIDIA#4635).
+    pace: pace::Pace,
+}
+
+impl Presenter {
+    /// Calls DXGI `Present`, updates framegen hooks, HUD panel, meter, and pace state.
+    fn show(&mut self) -> bool {
+        let mut showing = crate::timeline::span("the host's Present");
+        if self.framegen {
+            crate::framegen::before_present();
+        }
+        // SAFETY: live swap chain under presenter lock.
+        let status = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
+        if self.framegen {
+            // SAFETY: live swap chain under presenter lock.
+            crate::framegen::after_present(unsafe { self.swap_chain.GetLastPresentCount().ok() });
+        }
+        self.pace.shown(std::time::Instant::now());
+        showing.next("the frame meter");
+        if status == windows::Win32::Foundation::S_OK {
+            self.panel.frame(self.meter.line_due());
+        }
+        let presented = self.meter.record_present(self.hwnd, status);
+        showing.end();
+        presented
+    }
 }
 
 /// The frame rate, shown in the window's caption every second and logged every
@@ -7717,6 +7791,10 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
+        // Show any held present before touching the back buffer again (`pace`).
+        if p.pace.take(true).is_some() {
+            let _ = p.show();
+        }
         if planes.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
@@ -8007,20 +8085,15 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
-            let mut showing = crate::timeline::span("the host's Present");
-            if p.framegen {
-                crate::framegen::before_present();
-            }
-            let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
-            if p.framegen {
-                crate::framegen::after_present(p.swap_chain.GetLastPresentCount().ok());
-            }
-            showing.next("the frame meter");
-            if status == windows::Win32::Foundation::S_OK {
-                p.panel.frame(p.meter.line_due());
-            }
-            let presented = p.meter.record_present(p.hwnd, status);
-            showing.end();
+            let now = std::time::Instant::now();
+            let due = p.pace.ready(now).filter(|_| pace::on() && !p.framegen);
+            let presented = match due {
+                Some(due) if pace::wake_at(due) => {
+                    p.pace.hold(frame, due, now);
+                    true
+                }
+                _ => p.show(),
+            };
             if !presented {
                 return None;
             }
@@ -8029,6 +8102,20 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
+    }
+
+    /// Shows a held present when its time arrives; returns a later deadline if moved.
+    fn show_held(&self) -> Option<std::time::Instant> {
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let p = presenter.as_mut()?;
+        let (_, due) = p.pace.held?;
+        if std::time::Instant::now() < due {
+            return Some(due);
+        }
+        if p.pace.take(false).is_some() {
+            let _ = p.show();
+        }
+        None
     }
 
     fn presenter(
@@ -8090,6 +8177,7 @@ impl Host {
                 meter: Meter::new(),
                 composer: None,
                 panel: panel::Panel::new(),
+                pace: pace::Pace::default(),
             })
         }
     }

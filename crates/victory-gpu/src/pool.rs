@@ -230,8 +230,9 @@ struct Block<B> {
 struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
-    /// Pieces given back, and when each may be used again.
-    resting: VecDeque<(u64, Piece)>,
+    /// Pieces given back, when each may be used again (ms), and the newest
+    /// submission begun when it returned (VIctory-NVIDIA#4713).
+    resting: VecDeque<(u64, u64, Piece)>,
     /// Bytes of those pieces: free in their blocks only once rested.
     resting_bytes: u64,
     /// The empty blocks it was last told to keep, and the most it keeps.
@@ -419,7 +420,7 @@ impl<B: Clone> Pool<B> {
             block.out = block.out.saturating_sub(piece.len);
         }
         self.resting_bytes += piece.len;
-        self.resting.push_back((now + REST, piece));
+        self.resting.push_back((now.saturating_add(REST), crate::host::submissions().0, piece));
     }
 
     /// Makes the pieces that rested long enough free, and returns empty
@@ -433,8 +434,10 @@ impl<B: Clone> Pool<B> {
     /// blocks so GPU heaps are retired asynchronously rather than unmapped live.
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) -> Vec<B> {
         let mut any = false;
-        while let Some(&(ready, piece)) = self.resting.front()
+        let finished = crate::host::submissions().1;
+        while let Some(&(ready, submission, piece)) = self.resting.front()
             && ready <= now
+            && submission <= finished
         {
             self.resting.pop_front();
             self.resting_bytes = self.resting_bytes.saturating_sub(piece.len);
