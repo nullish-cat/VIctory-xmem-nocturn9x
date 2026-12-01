@@ -568,15 +568,41 @@ fn upscaler() -> &'static Upscaler {
             Some("balanced") => fsr(1.0 / 1.7, "FSR 4 Balanced", "FSR4 B"),
             Some("performance") => fsr(0.5, "FSR 4 Performance", "FSR4 P"),
             _ => {
-                let host = var("VICTORY_FSR_HOST").as_deref() == Some("1");
-                Upscaler {
-                    scale: var("VICTORY_RENDER_SCALE")
-                        .and_then(|v| v.parse::<f32>().ok())
-                        .filter(|s| (0.5..=1.0).contains(s))
-                        .unwrap_or(2.0 / 3.0),
-                    name: if host { "FSR 4" } else { "Built in" },
-                    short: if host { "FSR4" } else { "Built in" },
+                let ffx = var("VICTORY_UPSCALER").as_deref() == Some("7");
+                let fsr_ver = var("VICTORY_FSR_VERSION");
+                let host = var("VICTORY_FSR_HOST").as_deref() == Some("1")
+                    || (ffx && fsr_ver.as_deref().is_some_and(|v| !v.is_empty()));
+                let scale = if ffx {
+                    var("VICTORY_FFX_SCALE").or_else(|| var("VICTORY_RENDER_SCALE"))
+                } else {
+                    var("VICTORY_RENDER_SCALE")
                 }
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|s| (0.5..=1.0).contains(s))
+                .unwrap_or(2.0 / 3.0);
+                let is_fsr3 = fsr_ver.as_deref().is_some_and(|v| v.starts_with('3'));
+                let (name, short) = if !host {
+                    ("Built in", "Built in")
+                } else if is_fsr3 {
+                    if (scale - 2.0 / 3.0).abs() < 0.02 {
+                        ("FSR 3.1 Quality", "FSR3 Q")
+                    } else if (scale - 1.0 / 1.7).abs() < 0.02 {
+                        ("FSR 3.1 Balanced", "FSR3 B")
+                    } else if (scale - 0.5).abs() < 0.02 {
+                        ("FSR 3.1 Performance", "FSR3 P")
+                    } else {
+                        ("FSR 3.1", "FSR3")
+                    }
+                } else if (scale - 2.0 / 3.0).abs() < 0.02 {
+                    ("FSR 4 Quality", "FSR4 Q")
+                } else if (scale - 1.0 / 1.7).abs() < 0.02 {
+                    ("FSR 4 Balanced", "FSR4 B")
+                } else if (scale - 0.5).abs() < 0.02 {
+                    ("FSR 4 Performance", "FSR4 P")
+                } else {
+                    ("FSR 4", "FSR4")
+                };
+                Upscaler { scale, name, short }
             }
         }
     })

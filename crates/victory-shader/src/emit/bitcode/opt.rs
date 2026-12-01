@@ -1369,9 +1369,42 @@ impl Module {
             }
             a
         };
+        // Intrusive doubly-linked list + u128 order tags per block so finding
+        // the earliest reader and moving instructions stays O(1) instead of
+        // O(N) Vec scans/shifts per instruction.
+        const NONE: u32 = u32::MAX;
+        const STEP: u128 = 1u128 << 64;
+        let n_insts = self.insts.len();
+        let mut head = vec![NONE; n];
+        let mut tail = vec![NONE; n];
+        let mut prev = vec![NONE; n_insts];
+        let mut next = vec![NONE; n_insts];
+        let mut rank = vec![0u128; n_insts];
+        for &b in &tree.order {
+            let body = &self.blocks[b].body;
+            if let (&Some(&first), &Some(&last)) = (&body.first(), &body.last()) {
+                head[b] = first;
+                tail[b] = last;
+                for (k, &i) in body.iter().enumerate() {
+                    prev[i as usize] = if k > 0 { body[k - 1] } else { NONE };
+                    next[i as usize] = if k + 1 < body.len() { body[k + 1] } else { NONE };
+                    rank[i as usize] = ((k as u128) + 1) * STEP;
+                }
+            }
+        }
+        let relabel = |blk: usize, head: &[u32], next: &[u32], rank: &mut [u128]| {
+            let mut cur = head[blk];
+            let mut k = 1u128;
+            while cur != NONE {
+                rank[cur as usize] = k * STEP;
+                k += 1;
+                cur = next[cur as usize];
+            }
+        };
+        let mut dirty = vec![false; n];
         let mut moved = 0;
         for &b in tree.order.iter().rev() {
-            for &i in self.blocks[b].body.clone().iter().rev() {
+            for &i in self.blocks[b].body.iter().rev() {
                 if !movable(&self.insts[i as usize].op)
                     || readers[i as usize].is_empty()
                     || pinned[i as usize]
@@ -1384,36 +1417,96 @@ impl Module {
                 };
                 let rs = &readers[i as usize];
                 let mut to = rs[1..].iter().fold(at(&rs[0]), |t, r| common(t, at(r)));
-                while loops.iter().any(|l| l.1[to] && !l.1[b]) {
-                    to = tree.idom[to];
+                if to != b && !loops.is_empty() {
+                    while to != b && loops.iter().any(|l| l.1[to] && !l.1[b]) {
+                        to = tree.idom[to];
+                    }
                 }
-                let first = |body: &[u32]| {
-                    rs.iter()
-                        .filter_map(|r| match *r {
-                            Reader::Inst(u) if home[u as usize] == to => {
-                                body.iter().position(|&x| x == u)
-                            }
-                            _ => None,
-                        })
-                        .min()
-                        .unwrap_or(body.len())
-                };
+                // Earliest reader instruction currently living in `to`, if any.
+                let mut target = NONE;
+                let mut target_rank = u128::MAX;
+                for r in rs {
+                    if let Reader::Inst(u) = *r
+                        && home[u as usize] == to
+                        && rank[u as usize] < target_rank
+                    {
+                        target_rank = rank[u as usize];
+                        target = u;
+                    }
+                }
                 if to == b {
-                    let body = &mut self.blocks[b].body;
-                    let cur = body.iter().position(|&x| x == i).unwrap();
-                    let pos = first(body.as_slice());
-                    if pos <= cur + 1 {
+                    if target == NONE {
+                        if next[i as usize] == NONE {
+                            continue;
+                        }
+                    } else if target_rank <= rank[i as usize] || next[i as usize] == target {
                         continue;
                     }
-                    body.remove(cur);
-                    body.insert(pos - 1, i);
-                } else {
-                    self.blocks[b].body.retain(|&x| x != i);
-                    let pos = first(self.blocks[to].body.as_slice());
-                    self.blocks[to].body.insert(pos, i);
-                    home[i as usize] = to;
                 }
+                // Unlink `i` from `b`.
+                let p_old = prev[i as usize];
+                let n_old = next[i as usize];
+                if p_old == NONE {
+                    head[b] = n_old;
+                } else {
+                    next[p_old as usize] = n_old;
+                }
+                if n_old == NONE {
+                    tail[b] = p_old;
+                } else {
+                    prev[n_old as usize] = p_old;
+                }
+                // Link `i` into `to` immediately before `target` (or at tail).
+                if target == NONE {
+                    let t = tail[to];
+                    prev[i as usize] = t;
+                    next[i as usize] = NONE;
+                    if t == NONE {
+                        head[to] = i;
+                        rank[i as usize] = STEP;
+                    } else {
+                        next[t as usize] = i;
+                        if rank[t as usize] <= u128::MAX - STEP {
+                            rank[i as usize] = rank[t as usize] + STEP;
+                        } else {
+                            relabel(to, &head, &next, &mut rank);
+                        }
+                    }
+                    tail[to] = i;
+                } else {
+                    let p = prev[target as usize];
+                    prev[i as usize] = p;
+                    next[i as usize] = target;
+                    prev[target as usize] = i;
+                    if p == NONE {
+                        head[to] = i;
+                    } else {
+                        next[p as usize] = i;
+                    }
+                    let lo = if p == NONE { 0 } else { rank[p as usize] };
+                    let hi = rank[target as usize];
+                    if hi - lo > 1 {
+                        rank[i as usize] = lo + ((hi - lo) >> 1);
+                    } else {
+                        relabel(to, &head, &next, &mut rank);
+                    }
+                }
+                home[i as usize] = to;
+                dirty[b] = true;
+                dirty[to] = true;
                 moved += 1;
+            }
+        }
+        for &b in &tree.order {
+            if !dirty[b] {
+                continue;
+            }
+            let body = &mut self.blocks[b].body;
+            body.clear();
+            let mut cur = head[b];
+            while cur != NONE {
+                body.push(cur);
+                cur = next[cur as usize];
             }
         }
         moved
@@ -2456,5 +2549,38 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    #[test]
+    fn sink_large_block_is_linear_and_places_reads_before_first_use() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let cbuf_ty = k.m.func_ty(i32t, vec![i32t]);
+        k.m.ptr(cbuf_ty);
+        let cbuf = k
+            .m
+            .function("dx.op.cbufferLoadLegacy.i32", cbuf_ty, Some(Attr::ReadOnly), false);
+        let n = 4000u32;
+        let mut reads = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let arg = k.m.i32(i);
+            reads.push(k.m.call(k.b, cbuf, vec![arg]));
+        }
+        let mut acc = k.m.i32(0);
+        for &r in &reads {
+            acc = k.m.bin(k.b, Bin::Add, acc, r);
+        }
+        k.m.call(k.b, k.writes, vec![acc, acc]);
+        k.m.terminate(k.b, Term::Ret);
+        let moved = k.m.sink();
+        assert_eq!(moved, (n - 1) as usize);
+        // Every sunk read must sit immediately before its Add consumer.
+        let body = &k.m.blocks[k.b].body;
+        assert_eq!(body.len(), (2 * n + 1) as usize);
+        for idx in 0..n as usize {
+            let V::Inst(r_id) = reads[idx] else { unreachable!() };
+            assert_eq!(body[2 * idx], r_id);
+        }
+        k.m.write();
     }
 }
