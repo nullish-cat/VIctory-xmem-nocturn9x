@@ -57,11 +57,33 @@ pub(crate) const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done (see the presentation items in
-// `TODO.md`); report enabled, with the host display's luminance, once the
-// swap chain can present HDR.
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
+#[repr(C)]
+struct XDisplayHdrModeInfo {
+    min_tone_map_luminance: f32,
+    max_tone_map_luminance: f32,
+    max_full_frame_tone_map_luminance: f32,
+}
+
+/// 1: enabled (when `VICTORY_HDR=1`), 2: disabled (SDR presentation).
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    if let Some([min, max, max_full]) = victory_gpu::hdr_display_info() {
+        if !info.is_null() {
+            // SAFETY: caller provides a writable `XDisplayHdrModeInfo` out pointer.
+            unsafe {
+                info.cast::<XDisplayHdrModeInfo>()
+                    .write(XDisplayHdrModeInfo {
+                        min_tone_map_luminance: min,
+                        max_tone_map_luminance: max,
+                        max_full_frame_tone_map_luminance: max_full,
+                    });
+            }
+        }
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(preference, min, max, max_full, "HDR mode: enabled");
+        }
+        return 1;
+    }
     tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
     2
 }

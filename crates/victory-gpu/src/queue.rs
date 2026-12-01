@@ -217,6 +217,14 @@ fn planes_seen(planes: u32, parameters: *const Plane) {
 }
 
 #[cfg(windows)]
+fn plane_color_space(parameters: *const Plane) -> Option<u32> {
+    let offset = std::mem::offset_of!(RetailPlane, color_space);
+    let ptr = parameters.cast::<u8>().wrapping_add(offset);
+    let mut bytes = [0u8; size_of::<u32>()];
+    crate::host::read_into(ptr, &mut bytes).then(|| u32::from_ne_bytes(bytes))
+}
+
+#[cfg(windows)]
 fn overlay_resource(parameters: *const Plane) -> Option<This> {
     // Read only the second prefix at the 72-byte retail PresentX stride. A
     // caller using a different layout can still present its base plane safely.
@@ -486,11 +494,18 @@ extern "system" fn present(
             .filter(|&over_res| base_res != Some(over_res))
             .and_then(take_copy);
         let resource = texture.as_ref().map_or(0, |t| t.0);
+        let color_space = (planes > 0 && !plane_parameters.is_null())
+            .then(|| plane_color_space(plane_parameters))
+            .flatten();
         behind::present(
             this,
             texture.map(|(_, copy, state)| (copy, state)),
             overlay.map(|(_, copy, state)| (copy, state)),
-            Shown { frame, resource },
+            Shown {
+                frame,
+                resource,
+                color_space,
+            },
         );
     }
     #[cfg(not(windows))]
@@ -514,6 +529,7 @@ fn frame_ends() {
 struct Shown {
     frame: u64,
     resource: usize,
+    color_space: Option<u32>,
 }
 
 /// Shows `texture` (with optional `overlay` plane blended over it) in our window.
@@ -527,7 +543,7 @@ fn show_planes(
     let Some(host) = crate::host::host() else {
         return;
     };
-    let shown = host.present_planes(texture, state, overlay, what.frame);
+    let shown = host.present_planes(texture, state, overlay, what.color_space, what.frame);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]

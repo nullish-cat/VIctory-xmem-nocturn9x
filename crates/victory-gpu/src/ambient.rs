@@ -213,11 +213,7 @@ pub(crate) struct Band {
 pub(crate) fn rt_band() -> Option<Band> {
     static SET: OnceLock<Option<Band>> = OnceLock::new();
     *SET.get_or_init(|| {
-        let asked = std::env::var("VICTORY_AMBIENT_RT").ok().or_else(|| {
-            std::env::var_os("VICTORY_BVH_BUILDER")
-                .is_some_and(|v| v == "1")
-                .then(|| "0.7,1.5".to_owned())
-        });
+        let asked = std::env::var("VICTORY_AMBIENT_RT").ok();
         let band = parse_band(&asked?)?;
         tracing::info!(
             least = band.least,

@@ -123,6 +123,25 @@ pub mod um;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use host::world_since;
+#[cfg(not(windows))]
+pub fn world_since() -> Option<std::time::Instant> {
+    None
+}
+#[cfg(windows)]
+pub use cores::off_the_frames_cores;
+#[cfg(not(windows))]
+pub fn off_the_frames_cores() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get())
+}
+/// Host HDR display luminance `[min, max, max_full_frame]` in nits when `VICTORY_HDR=1`.
+#[cfg(windows)]
+pub use host::hdr_display_info;
+#[cfg(not(windows))]
+pub fn hdr_display_info() -> Option<[f32; 3]> {
+    None
+}
 /// `victory node-probe` (see `host::node_test`).
 #[cfg(windows)]
 pub use host::node_test::standalone as node_probe;

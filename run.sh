@@ -42,6 +42,12 @@ if [ -f "$root/run.conf" ]; then
   set +a
 fi
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+if [ "${VICTORY_HDR:-0}" = 1 ]; then
+  export DXVK_HDR=1 PROTON_ENABLE_WAYLAND=1 PROTON_ENABLE_HDR=1
+  if [ -n "${WAYLAND_DISPLAY:-}" ] && [ "${VICTORY_HDR_X11:-0}" != 1 ]; then
+    unset DISPLAY
+  fi
+fi
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi

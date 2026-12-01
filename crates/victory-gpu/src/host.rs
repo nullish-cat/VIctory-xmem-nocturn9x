@@ -696,6 +696,14 @@ fn private_bytes() -> u64 {
 /// draws nothing at seconds per frame.
 static ON_FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
 
+/// When the first world frame (500 draws or more) was presented.
+static WORLD_SINCE: OnceLock<std::time::Instant> = OnceLock::new();
+
+/// When the world started (the first frame of 500 draws or more), if it has.
+pub fn world_since() -> Option<std::time::Instant> {
+    WORLD_SINCE.get().copied()
+}
+
 /// Sets what a host GPU failure does (the runtime's crash report).
 pub fn on_failure(report: fn(&str) -> !) {
     let _ = ON_FAILURE.set(report);
@@ -7055,6 +7063,113 @@ impl Host {
     }
 }
 
+/// Whether HDR presentation is opted in (`VICTORY_HDR=1`).
+pub(crate) fn hdr_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR").is_some_and(|v| v == "1"))
+}
+
+static HDR_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn hdr_active() -> bool {
+    HDR_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Host display HDR luminance `[min, max, max_full_frame]` in nits when
+/// `VICTORY_HDR=1`, queried from `IDXGIOutput6::GetDesc1` with sensible
+/// fallbacks and optional `VICTORY_HDR_MAX_NITS` override.
+pub fn hdr_display_info() -> Option<[f32; 3]> {
+    static INFO: std::sync::OnceLock<Option<[f32; 3]>> = std::sync::OnceLock::new();
+    *INFO.get_or_init(|| {
+        if !hdr_enabled() {
+            return None;
+        }
+        let query_output = || -> Option<DXGI_OUTPUT_DESC1> {
+            unsafe {
+                let output: IDXGIOutput =
+                    if let Some(adapter) = host().and_then(|h| h.adapter.as_ref()) {
+                        adapter.EnumOutputs(0).ok()?
+                    } else {
+                        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+                        let adapter = factory.EnumAdapters1(0).ok()?;
+                        adapter.EnumOutputs(0).ok()?
+                    };
+                let output6: IDXGIOutput6 = output.cast().ok()?;
+                output6.GetDesc1().ok()
+            }
+        };
+        let desc = query_output();
+        if let Some(d) = &desc {
+            tracing::info!(
+                color_space = d.ColorSpace.0,
+                min_nits = d.MinLuminance,
+                max_nits = d.MaxLuminance,
+                max_full_nits = d.MaxFullFrameLuminance,
+                "HDR display output queried via DXGI"
+            );
+        } else {
+            tracing::info!("HDR display output: DXGI query unavailable; using fallback luminance");
+        }
+        let override_max = std::env::var("VICTORY_HDR_MAX_NITS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .map(|n| n.clamp(200.0, 10_000.0));
+        let (mut min, mut max, mut max_full) = desc.map_or((0.001, 1000.0, 1000.0), |d| {
+            let min = if d.MinLuminance > 0.0 && d.MinLuminance.is_finite() {
+                d.MinLuminance
+            } else {
+                0.001
+            };
+            let max = if d.MaxLuminance > 100.0 && d.MaxLuminance.is_finite() {
+                d.MaxLuminance
+            } else {
+                1000.0
+            };
+            let max_full = if d.MaxFullFrameLuminance > 100.0 && d.MaxFullFrameLuminance.is_finite()
+            {
+                d.MaxFullFrameLuminance
+            } else {
+                max
+            };
+            (min, max, max_full)
+        });
+        if let Some(n) = override_max {
+            max = n;
+            max_full = max_full.min(n);
+        }
+        if min <= 0.0 {
+            min = 0.001;
+        }
+        Some([min, max, max_full])
+    })
+}
+
+fn target_color_space(format: DXGI_FORMAT, plane_color_space: Option<u32>) -> DXGI_COLOR_SPACE_TYPE {
+    if !hdr_enabled() {
+        return DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let key = ((format.0 as u64) << 32) | u64::from(plane_color_space.unwrap_or(u32::MAX));
+    if LAST.swap(key, Ordering::Relaxed) != key {
+        tracing::info!(
+            format = format.0,
+            plane_color_space = ?plane_color_space,
+            "HDR present color space observation"
+        );
+    }
+    if plane_color_space == Some(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020.0 as u32)
+        || (format == DXGI_FORMAT_R10G10B10A2_UNORM && plane_color_space != Some(0))
+    {
+        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+    } else if plane_color_space == Some(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709.0 as u32)
+        || (format == DXGI_FORMAT_R16G16B16A16_FLOAT && plane_color_space != Some(0))
+    {
+        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+    } else {
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+    }
+}
+
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
 fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
@@ -7075,6 +7190,7 @@ struct Presenter {
     height: u32,
     format: DXGI_FORMAT,
     framegen: bool,
+    color_space: DXGI_COLOR_SPACE_TYPE,
     copy: HostList,
     /// With presents sent ahead ([`Flight`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -7185,6 +7301,9 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
+        if draws >= 500.0 {
+            let _ = WORLD_SINCE.set(std::time::Instant::now());
+        }
         (self.since, self.frames, self.drawn) = (crate::clock::Instant::now(), 0, drawn);
         // The lines (every second, and more every 5 s: sorting, system
         // calls, some forty lines written) are made by a thread of ours
@@ -7547,7 +7666,7 @@ impl Host {
     /// shown; else, in diagnostics builds, whether the frame was black.
     #[allow(dead_code)]
     pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
-        self.present_planes(texture, state, None, frame)
+        self.present_planes(texture, state, None, None, frame)
     }
 
     /// Shows `texture`, optionally alpha-compositing a second `overlay` plane
@@ -7557,6 +7676,7 @@ impl Host {
         texture: &ID3D12Resource,
         state: u32,
         overlay: Option<(&ID3D12Resource, u32)>,
+        plane_color_space: Option<u32>,
         frame: u64,
     ) -> Option<bool> {
         // SAFETY: a live resource.
@@ -7572,7 +7692,11 @@ impl Host {
             ))
         });
         let format = if planes.is_some() {
-            DXGI_FORMAT_R8G8B8A8_UNORM
+            if hdr_enabled() {
+                swap_format(desc.Format).unwrap_or(DXGI_FORMAT_R8G8B8A8_UNORM)
+            } else {
+                DXGI_FORMAT_R8G8B8A8_UNORM
+            }
         } else {
             let Some(format) = swap_format(desc.Format) else {
                 tracing::warn!(format = desc.Format.0, "cannot present this format");
@@ -7599,7 +7723,7 @@ impl Host {
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.present_planes(texture, state_u32, None, plane_color_space, frame);
                 }
             }
         }
@@ -7615,6 +7739,8 @@ impl Host {
                 Ok(()) => {
                     if p.format != format {
                         p.composer = None;
+                        p.color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+                        HDR_ACTIVE.store(false, Ordering::Relaxed);
                     }
                     (p.width, p.height, p.format) = (width, height, format);
                     if p.framegen {
@@ -7635,13 +7761,44 @@ impl Host {
                 }
             }
         }
+        let want_cs = target_color_space(format, plane_color_space);
+        if p.color_space != want_cs {
+            // SAFETY: live IDXGISwapChain3.
+            let support = unsafe { p.swap_chain.CheckColorSpaceSupport(want_cs) }.unwrap_or(0);
+            let set = unsafe { p.swap_chain.SetColorSpace1(want_cs) };
+            match set {
+                Ok(()) => {
+                    HDR_ACTIVE.store(
+                        want_cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                            || want_cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+                        Ordering::Relaxed,
+                    );
+                    tracing::info!(
+                        color_space = want_cs.0,
+                        format = format.0,
+                        support,
+                        frame,
+                        "swap chain color space set"
+                    );
+                }
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    color_space = want_cs.0,
+                    format = format.0,
+                    support,
+                    frame,
+                    "swap chain color space not set"
+                ),
+            }
+            p.color_space = want_cs;
+        }
         if planes.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.present_planes(texture, state_u32, None, plane_color_space, frame);
                 }
             }
         }
@@ -7717,7 +7874,7 @@ impl Host {
                         drop(back);
                         drop(presenter);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
-                        return self.present_planes(texture, state_u32, None, frame);
+                        return self.present_planes(texture, state_u32, None, plane_color_space, frame);
                     }
                     static ONCE: std::sync::atomic::AtomicBool =
                         std::sync::atomic::AtomicBool::new(false);
@@ -7926,6 +8083,7 @@ impl Host {
                 height,
                 format,
                 framegen,
+                color_space: DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
                 copy,
                 ahead: Vec::new(),
                 hwnd,

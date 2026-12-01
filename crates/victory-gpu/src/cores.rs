@@ -215,6 +215,23 @@ pub(crate) fn keep_on_fast_cores(what: &str) {
     );
 }
 
+/// How many logical processors are free off the frame's fast cores (or all
+/// logical processors if all cores are alike and the frame is not pinned to
+/// a subset).
+pub fn off_the_frames_cores() -> usize {
+    static OFF: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        let sets = cpu_sets();
+        let fast = fast_sets(&sets);
+        let all = std::thread::available_parallelism().map_or(4, |n| n.get());
+        if fast.is_empty() || fast.len() >= sets.len() {
+            all
+        } else {
+            (sets.len() - fast.len()).max(1)
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

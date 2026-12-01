@@ -556,7 +556,8 @@ impl Upscaler {
 
 /// From the switches the loader applies: `VICTORY_FSR_4K` (FSR 4 to 4K at its
 /// preset's scale), else the title's own upscaler at `VICTORY_RENDER_SCALE`
-/// (0.5 to 1.0; 2/3 without it, the title's Series X default).
+/// (0.5 to 1.0; 2/3 without it, the title's Series X default), served by
+/// FSR 4 with `VICTORY_FSR_HOST=1`.
 fn upscaler() -> &'static Upscaler {
     static IT: OnceLock<Upscaler> = OnceLock::new();
     IT.get_or_init(|| {
@@ -566,14 +567,17 @@ fn upscaler() -> &'static Upscaler {
             Some("quality") => fsr(2.0 / 3.0, "FSR 4 Quality", "FSR4 Q"),
             Some("balanced") => fsr(1.0 / 1.7, "FSR 4 Balanced", "FSR4 B"),
             Some("performance") => fsr(0.5, "FSR 4 Performance", "FSR4 P"),
-            _ => Upscaler {
-                scale: var("VICTORY_RENDER_SCALE")
-                    .and_then(|v| v.parse::<f32>().ok())
-                    .filter(|s| (0.5..=1.0).contains(s))
-                    .unwrap_or(2.0 / 3.0),
-                name: "Built in",
-                short: "Built in",
-            },
+            _ => {
+                let host = var("VICTORY_FSR_HOST").as_deref() == Some("1");
+                Upscaler {
+                    scale: var("VICTORY_RENDER_SCALE")
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .filter(|s| (0.5..=1.0).contains(s))
+                        .unwrap_or(2.0 / 3.0),
+                    name: if host { "FSR 4" } else { "Built in" },
+                    short: if host { "FSR4" } else { "Built in" },
+                }
+            }
         }
     })
 }
@@ -627,6 +631,7 @@ struct Snapshot {
     render_size: [u32; 2],
     upscaler: &'static Upscaler,
     mode_tag: String,
+    hdr_active: bool,
     proc_cpu_pct: f64,
     proc_cores: f64,
     sys_cpu_pct: f64,
@@ -967,11 +972,12 @@ impl GdiSurface {
                 format!("{rw}x{rh} -> {ow}x{oh} [{upscaler}]")
             }
         };
+        let hdr = if s.hdr_active { "HDR:ON" } else { "HDR:OFF" };
         let badge = if compact {
-            format!("{} | FG:OFF", sizes(s.upscaler.short))
+            format!("{} | {hdr} | FG:OFF", sizes(s.upscaler.short))
         } else {
             format!(
-                "VIctory {} | {} | {} | FG:OFF",
+                "VIctory {} | {} | {} | {hdr} | FG:OFF",
                 env!("VICTORY_BUILD"),
                 s.mode_tag,
                 sizes(s.upscaler.name)
@@ -1713,6 +1719,7 @@ impl Panel {
             render_size: upscaler.render_size(self.output_size),
             upscaler,
             mode_tag,
+            hdr_active: super::hdr_active(),
             proc_cpu_pct: self.cpu.proc_pct,
             proc_cores: self.cpu.proc_cores,
             sys_cpu_pct: self.cpu.sys_pct,
@@ -1948,6 +1955,7 @@ mod tests {
                 }
             },
             mode_tag: "xmem RT".to_owned(),
+            hdr_active: false,
             proc_cpu_pct: if stress { 97.0 } else { 52.0 },
             proc_cores: if stress { 15.6 } else { 4.1 },
             sys_cpu_pct: if stress { 99.0 } else { 80.0 },

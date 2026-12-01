@@ -92,7 +92,14 @@ pub fn run(
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
-        if std::env::var_os("VICTORY_FSR_VERSION").is_some_and(|v| !v.is_empty())
+        if std::env::var("VICTORY_FSR_HOST").is_ok_and(|v| v.trim() == "1") {
+            let dir = cfg.fidelityfx_dir.as_deref().context(
+                "VICTORY_FSR_HOST requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+            )?;
+            victory_hle::modules::fidelityfx::use_host_dir(dir)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
+        } else if std::env::var_os("VICTORY_FSR_VERSION").is_some_and(|v| !v.is_empty())
             && let Some(dir) = cfg.fidelityfx_dir.as_deref()
         {
             victory_hle::modules::fidelityfx::use_host_dir(dir)

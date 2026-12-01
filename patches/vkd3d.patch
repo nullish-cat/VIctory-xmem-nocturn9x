@@ -1,8 +1,58 @@
 diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
-index 08b9e266..2041ac09 100644
+index 08b9e26..9b25f15 100644
 --- a/libs/vkd3d/device.c
 +++ b/libs/vkd3d/device.c
-@@ -9225,9 +9225,7 @@ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device,
+@@ -6256,13 +6256,17 @@ static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_embedded_64_16_
+          * there is a misalignment.
+          * It is also faster since the subtract is folded in to the constant address offsets. */
+ 
++        /* Src can be from a shader-visible heap (no CACHED_MASK) or a CPU heap. */
++        const void *src_payload = (src_descriptor_range_offset.ptr & VKD3D_RESOURCE_EMBEDDED_CACHED_MASK)
++                ? (const void *)(src_descriptor_range_offset.ptr - VKD3D_RESOURCE_EMBEDDED_CACHED_MASK)
++                : (const void *)src_descriptor_range_offset.ptr;
++
+         if (VKD3D_EXPECT_TRUE(descriptor_count == 1))
+         {
+             if (VKD3D_EXPECT_TRUE(!(dst_descriptor_range_offset.ptr & VKD3D_RESOURCE_EMBEDDED_CACHED_MASK)))
+             {
+                 vkd3d_memcpy_aligned_64_non_temporal(
+-                        (void *)dst_descriptor_range_offset.ptr,
+-                        (const void *)(src_descriptor_range_offset.ptr - VKD3D_RESOURCE_EMBEDDED_CACHED_MASK));
++                        (void *)dst_descriptor_range_offset.ptr, src_payload);
+             }
+             else
+             {
+@@ -6271,7 +6275,7 @@ static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_embedded_64_16_
+                  * This path is basically never taken. */
+                 vkd3d_memcpy_aligned_64_cached(
+                         (void *)(dst_descriptor_range_offset.ptr - VKD3D_RESOURCE_EMBEDDED_CACHED_MASK),
+-                        (const void *)(src_descriptor_range_offset.ptr - VKD3D_RESOURCE_EMBEDDED_CACHED_MASK));
++                        src_payload);
+             }
+         }
+         else
+@@ -6279,9 +6283,7 @@ static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_embedded_64_16_
+             if (VKD3D_EXPECT_TRUE(!(dst_descriptor_range_offset.ptr & VKD3D_RESOURCE_EMBEDDED_CACHED_MASK)))
+             {
+                 vkd3d_memcpy_aligned_non_temporal(
+-                        (void *)dst_descriptor_range_offset.ptr,
+-                        (const void *)(src_descriptor_range_offset.ptr - VKD3D_RESOURCE_EMBEDDED_CACHED_MASK),
+-                        64 * descriptor_count);
++                        (void *)dst_descriptor_range_offset.ptr, src_payload, 64 * descriptor_count);
+             }
+             else
+             {
+@@ -6290,8 +6292,7 @@ static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_embedded_64_16_
+                  * This path is basically never taken. */
+                 vkd3d_memcpy_aligned_cached(
+                         (void *)(dst_descriptor_range_offset.ptr - VKD3D_RESOURCE_EMBEDDED_CACHED_MASK),
+-                        (const void *)(src_descriptor_range_offset.ptr - VKD3D_RESOURCE_EMBEDDED_CACHED_MASK),
+-                        64 * descriptor_count);
++                        src_payload, 64 * descriptor_count);
+             }
+         }
+     }
+@@ -9225,9 +9226,7 @@ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device,
      switch (heap_type)
      {
          case D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV:

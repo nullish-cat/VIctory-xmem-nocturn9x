@@ -174,12 +174,20 @@ fn skipped(movie: *mut Movie) -> bool {
         // the movie structure, which starts with `Movie`.
         let m = unsafe { &*movie };
         let looping = m.open_flags & WILL_LOOP != 0;
-        let skip = m.frames > 0 && (!looping || MODE.load(Ordering::Relaxed) == Mode::All as u8);
+        // Only movies opened before the world are skipped: those after it
+        // (TV channels, screens in the world) are drawn into the world's
+        // textures, and a skipped one leaves its planes as the DLL left
+        // them, so the screen shows stripes of noise (VIctory-NVIDIA#4726).
+        let in_world = victory_gpu::world_since().is_some();
+        let skip = m.frames > 0
+            && !in_world
+            && (!looping || MODE.load(Ordering::Relaxed) == Mode::All as u8);
         tracing::info!(
             width = m.width,
             height = m.height,
             frames = m.frames,
             looping,
+            in_world,
             skip,
             "Bink movie"
         );

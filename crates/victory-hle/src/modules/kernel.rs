@@ -420,6 +420,162 @@ pub(crate) extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+/// How the title's thread affinities are applied (`VICTORY_TITLE_AFFINITY`):
+/// `fast` (default) maps processor numbers fastest-first and core-by-core
+/// (so Linux/Wine SMT siblings sit side by side as on Windows, VIctory-NVIDIA#4699),
+/// `free` leaves threads to the OS scheduler, `keep` passes masks through unchanged.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TitleAffinity {
+    Fast,
+    Free,
+    Keep,
+}
+
+fn title_affinity() -> TitleAffinity {
+    static MODE: std::sync::OnceLock<TitleAffinity> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("VICTORY_TITLE_AFFINITY")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("free") => TitleAffinity::Free,
+            Some("keep") => TitleAffinity::Keep,
+            _ => TitleAffinity::Fast,
+        }
+    })
+}
+
+#[cfg(windows)]
+fn fast_first() -> Option<&'static [u8]> {
+    static ORDER: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    ORDER
+        .get_or_init(|| {
+            use windows_sys::Win32::System::SystemInformation::{
+                GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+            };
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let mut bytes = 0u32;
+            // SAFETY: size query followed by fill into a buffer of that size.
+            unsafe {
+                GetSystemCpuSetInformation(
+                    std::ptr::null_mut(),
+                    0,
+                    &mut bytes,
+                    GetCurrentProcess(),
+                    0,
+                )
+            };
+            let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+            // SAFETY: buffer holds `bytes` bytes, aligned for records.
+            let ok = unsafe {
+                GetSystemCpuSetInformation(
+                    buffer.as_mut_ptr().cast(),
+                    bytes,
+                    &mut bytes,
+                    GetCurrentProcess(),
+                    0,
+                )
+            };
+            if ok == 0 {
+                return None;
+            }
+            let mut cores = Vec::new();
+            let mut at = 0usize;
+            while at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
+                // SAFETY: record inside buffer; each carries its own size.
+                let info = unsafe {
+                    &*(buffer
+                        .as_ptr()
+                        .cast::<u8>()
+                        .add(at)
+                        .cast::<SYSTEM_CPU_SET_INFORMATION>())
+                };
+                if info.Size == 0 {
+                    break;
+                }
+                // SAFETY: CpuSet is the only record type returned.
+                let set = unsafe { &info.Anonymous.CpuSet };
+                if set.Group == 0 {
+                    cores.push((set.LogicalProcessorIndex, set.EfficiencyClass, set.CoreIndex));
+                }
+                at += info.Size as usize;
+            }
+            Some(order_fast_first(&cores))
+        })
+        .as_deref()
+}
+
+/// Logical processor numbers ordered fastest first, then core by core (a
+/// core's two SMT threads side by side, matching Windows under Linux/Wine),
+/// then by logical number, from `(number, efficiency class, core)`.
+fn order_fast_first(cores: &[(u8, u8, u8)]) -> Vec<u8> {
+    let mut cores = cores.to_vec();
+    cores.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)).then(a.0.cmp(&b.0)));
+    cores.into_iter().map(|c| c.0).collect()
+}
+
+/// Remaps a title processor mask through `order`; bits past `order` stay as-is.
+fn remap_mask(mask: usize, order: &[u8]) -> usize {
+    let mut out = 0usize;
+    for i in 0..usize::BITS as usize {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let to = order.get(i).map_or(i, |&p| p as usize);
+        if to < usize::BITS as usize {
+            out |= 1 << to;
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+pub(crate) extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    affinity: *const windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+    previous: *mut windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+) -> i32 {
+    use windows_sys::Win32::System::Threading::{
+        GetThreadGroupAffinity, SetThreadGroupAffinity as host_set,
+    };
+    let mode = title_affinity();
+    if affinity.is_null() || mode == TitleAffinity::Keep {
+        // SAFETY: title arguments passed through.
+        return unsafe { host_set(thread, affinity, previous) };
+    }
+    if mode == TitleAffinity::Free {
+        if !previous.is_null() {
+            // SAFETY: title thread handle and out pointer.
+            return unsafe { GetThreadGroupAffinity(thread, previous) };
+        }
+        return 1;
+    }
+    // SAFETY: title passes a valid affinity to read.
+    let mut asked = unsafe { *affinity };
+    if asked.Group == 0
+        && let Some(order) = fast_first()
+    {
+        let mapped = remap_mask(asked.Mask, order);
+        static SAID: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.len() < 64 && !said.contains(&asked.Mask) {
+            said.push(asked.Mask);
+            tracing::info!(
+                asked = format_args!("{:#x}", asked.Mask),
+                given = format_args!("{mapped:#x}"),
+                "a title thread asks for these processors (logged once per mask)"
+            );
+        }
+        drop(said);
+        if mapped != 0 {
+            asked.Mask = mapped;
+        }
+    }
+    // SAFETY: title thread handle and out pointer, our copy of its affinity.
+    unsafe { host_set(thread, &asked, previous) }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -428,6 +584,7 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
+            "api-ms-win-core-processtopology-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -455,6 +612,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            #[cfg(windows)]
+            hle_export!(SetThreadGroupAffinity),
         ],
     }
 }

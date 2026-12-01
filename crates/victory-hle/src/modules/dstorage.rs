@@ -508,9 +508,21 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let workers = logical.min(WORKERS);
-        let priority = -1;
+        // Where DirectStorage workers share the frame's processors (all cores
+        // alike, not split onto an off-frame half), cap them to a quarter of
+        // processors (2..=8) at normal priority to prevent camera-turn lock
+        // preemption stalls (VIctory-NVIDIA#4639).
+        let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
+        let all = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let free = victory_gpu::off_the_frames_cores();
+        let shared = free >= all;
+        let workers = match number("VICTORY_DSTORAGE_WORKERS") {
+            Some(n) if n > 0 => n as usize,
+            _ if shared => shared_workers(all),
+            _ => free.min(WORKERS),
+        };
+        let priority = number("VICTORY_DSTORAGE_PRIORITY")
+            .map_or(if shared { 0 } else { -1 }, |p| p.clamp(-2, 2));
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -533,6 +545,12 @@ fn scheduler() -> Option<&'static Scheduler> {
         tracing::info!(workers = started, priority, "dstorage: workers");
     });
     Some(scheduler)
+}
+
+/// How many workers unpack where they share the frame's `processors`: a
+/// quarter of them, 2 at least and 8 at most (VIctory-NVIDIA#4639).
+fn shared_workers(processors: usize) -> usize {
+    (processors / 4).clamp(2, 8)
 }
 
 impl Scheduler {
